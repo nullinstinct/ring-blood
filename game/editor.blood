@@ -1181,6 +1181,10 @@ pub fn App.reply(mut a: App, tag: str, c: std.json.Cursor) fails { std.json.Bad 
         a.log_reply(status, body)?
         return
     }
+    if tag.starts_with("share-") {
+        a.sharing_reply(tag, status, body)
+        return
+    }
     let got = false
     try {
         if ok && std.json.Cursor.new(body).opt_field("patterns")? is .Some(list) {

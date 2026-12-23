@@ -335,6 +335,10 @@ fn App.answer(mut a: App, e: Event2) {
             a.active = 1 - a.active
         }
         "reset" => a.mixes[a.active] = DEFAULT_TUNE
+        "unshare" => {
+            a.unshare()
+            return
+        }
         "clearScores" => {
             a.clear_scores()
             return

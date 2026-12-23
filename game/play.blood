@@ -562,13 +562,13 @@ fn Run.touched(r: Run, event: u64) -> bool {
 
 // ---------- Tests: play a chart with perfect, careless and wild hands ----------
 
-fn test_run(level: u64) -> Run {
+priv fn test_run(level: u64) -> Run {
     let song = SONGS[0]
     Run.begin(song, DEFAULT_TUNE, compose(song, DEFAULT_TUNE), level, 0.0, .None, 0)
 }
 
 /// Play `seconds` of a song, tapping every circle `late` ms after its beat. `flick` also throws the pink ones.
-fn test_play(late: f64, seconds: f64, flick: bool, hands: bool) -> Run {
+priv fn test_play(late: f64, seconds: f64, flick: bool, hands: bool) -> Run {
     let r = test_run(1)
     let s = Stage.fresh(7)
     let now: f64 = 0.0

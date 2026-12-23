@@ -56,7 +56,7 @@ pub fn App.menu_html(a: App) -> str {
     h.push("</select></label><label class='switch'>Echoes on every song<input type='checkbox' id='echoSel' data-setting='0'${if a.quick.echoes { " checked" } else { "" }}></label><details><summary>Watch a player</summary><p>They play the chosen song by the same rules as you. Tap the ring to stop.</p><div class='row'>")
     for i in 0..3u64 { h.push("<button data-v='watch' data-i='${i}'>${skill_name(i)}</button>") }
     h.push("</div></details>")
-    h.push("<details id='credits'><summary>Song credits</summary><ul>")
+    h.push("<section class='shAsk' id='shLine'>${a.sharing_line()}</section><details id='credits'><summary>Song credits</summary><ul>")
     for c in CREDITS { h.push("<li><a href='${c.0}' target='_blank' rel='noopener'>${c.1}</a> by ${c.2}</li>") }
     h.push("</ul></details></div></div><p id='labMessage' role='status'>${a.message}</p><div id='dock'><small id='labStatus'>${esc(song.name)} · ")
     if picked is .Some(i) {

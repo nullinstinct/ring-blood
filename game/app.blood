@@ -25,6 +25,7 @@ pub struct App {
     page: pages.Page = pages.Page.Songs, song: u64 = 0, home: str = pages.FRONT, device: str = "desktop", secure: bool = false
     mixes: [[i64; 26]; 2], active: u64 = 0, bar: i64 = 3, from_bar: bool = false, open: u32 = 32, focus: i64 = -1
     shared: Option<(u64, [i64; 26])> = .None
+    share: Sharing = Sharing {}
     message: str = "", last: Option<Last> = .None
     level: u64 = 1, pattern: str = "" // the song menu's choices
     ed: Editor, log: Log
@@ -154,11 +155,12 @@ fn App.handle(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
         }
         "look" => a.turn_look(e.i)
         // An open card covers the page, but a keyboard can still reach what is behind it. Only the card may answer.
-        _ => if a.board { a.board_event(e.act) } else if a.run.is_none() && a.busy == IDLE && (a.card.id.is_empty() || c.str_or("from", "")? == "rt") {
+        _ => if a.board { a.board_event(e.act) } else if a.run.is_none() && a.busy == IDLE && (a.card.id.is_empty() || (c.str_or("from", "")? == "rt" || c.str_or("from", "")? == "sh")) {
             match c.str_or("from", "")? {
                 "ch" => a.edit(e)
                 "pl" => a.rate(e)
                 "rt" => a.card_event(e)
+                "sh" => a.sharing_event(e.act)
                 "qk" => a.quick_event(e)
                 "v" => a.choose(e)
                 "cp" => a.edit_field(e)
@@ -186,6 +188,8 @@ fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
     try { a.log.read(c.str_or("log", "")?)? } catch { std.json.Bad { .. } => a.damaged("log", c.str_or("log", "")?) }
     try { a.read_link(c.str_or("link", "")?)? } catch { std.json.Bad { .. } => a.damaged("link", c.str_or("link", "")?) }
     try { a.read_scores(c.str_or("scores", "")?)? } catch { std.json.Bad { .. } => a.damaged("scores", c.str_or("scores", "")?) }
+    a.share.open = !c.str_or("plays", "")?.is_empty()
+    try { a.read_sharing(c.str_or("share", "")?)? } catch { std.json.Bad { .. } => a.damaged("share", c.str_or("share", "")?) }
     let look = whole(c.str_or("look", "")?, FIRST_LOOK.to_i64())
     if look >= 0 && look < LOOKS.to_i64() { a.stage.look = look.to_u64() }
     if a.shared.is_some() { a.page = pages.Page.Lab }
@@ -196,6 +200,7 @@ fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
     a.show(false)
     a.sync_library()
     a.sync_log()
+    a.send_shared()
 }
 
 /// Nothing is playing or loading, so the page may reload itself.
