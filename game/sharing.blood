@@ -1,0 +1,241 @@
+/// Sharing rated plays with the game's server. Off until the player says yes, and they can stop or delete everything later.
+/// What a play looks like on its way out is in the `plays` package. The server reads it with that same code.
+namespace ring
+
+const UNASKED: u8 = 0
+const SHARING: u8 = 1
+const NOT_SHARING: u8 = 2
+
+/// `key` is made by the server and proves which plays are yours. `queue` holds rated plays that are not sent yet.
+pub struct Sharing { open: bool = false, state: u8 = UNASKED, key: str = "", queue: Vec<str> = [], sending: str = "", busy: bool = false, note: str = "" }
+
+pub fn App.read_sharing(mut a: App, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    a.share.state = std.num.clamp(c.i64_or("state", 0)?, 0, 2).to_u8()
+    a.share.key = c.str_or("key", "")?
+    if c.opt_field("queue")? is .Some(list) { while list.next_elem()? is .Some(q) { a.share.queue.push(q.as_str()?) } }
+}
+
+fn App.save_sharing(mut a: App) {
+    let ids: Vec<str> = []
+    if !a.share.sending.is_empty() { ids.push(std.json.encode(a.share.sending)) }
+    for id in a.share.queue { ids.push(std.json.encode(id)) }
+    a.tell(["store", "share", "{\"state\":${a.share.state},\"key\":${std.json.encode(a.share.key)},\"queue\":[${std.text.join(ids, ",")}]}"])
+}
+
+/// A rated play as the server takes it, or nothing when it may not be shared, like a play of the player's own song.
+fn Entry.shared(e: Entry) -> Option<str> {
+    let p = try { e.numbers()? } catch { std.json.Bad { .. } => return .None }
+    let line = p.line()
+    if plays.read(line) is .Ok(_) { .Some(move line) } else { .None }
+}
+
+fn Entry.numbers(e: Entry) -> plays.Play fails { std.json.Bad } {
+    let c = std.json.Cursor.new("{${e.core}}")
+    let made = c.field("gen")?
+    let mix = "-"
+    if made.opt_field("mix")? is .Some(m) && !made.bool_or("edited", false)? {
+        mix = ""
+        for k in KIND_ID { mix.push("${m.i64_or(k, 2)?}") }
+    }
+    let pads: Vec<str> = []
+    let list = c.field("pads")?
+    while list.next_elem()? is .Some(q) { pads.push(q.as_str()?) }
+    let result = c.field("result")?
+    let hits: Vec<Option<Vec<i64>>> = []
+    let beats = result.field("hits")?
+    while beats.next_elem()? is .Some(q) {
+        if q.kind()? == std.json.Kind.Null {
+            hits.push(.None)
+            continue
+        }
+        let taps: Vec<i64> = []
+        while q.next_elem()? is .Some(t) { taps.push(t.as_i64()?) }
+        hits.push(.Some(move taps))
+    }
+    plays.Play {
+        id: e.id.clone(), rev: e.rev, song: e.song.clone(), start: c.field("start")?.as_i64()?, finished: result.bool_or("finished", false)?, device: c.str_or("device", "")?
+        mix: move mix, verdict: e.verdict.to_i64(), reasons: e.reasons.to_i64(), pads: move pads, hits: move hits
+    }
+}
+
+/// The player is done rating this one.
+pub fn App.share_play(mut a: App, id: str) {
+    if !a.share.open || a.share.state != SHARING { return }
+    let .Some(i) = a.log.find(id) else { return }
+    if a.log.entries[i].verdict == 0 { return }
+    if !std.slice.any(a.share.queue, { x => x == id }) { a.share.queue.push(id.clone()) }
+    a.save_sharing()
+    a.send_shared()
+}
+
+/// Send the next play, one at a time. The first one needs a key.
+pub fn App.send_shared(mut a: App) {
+    while a.share.open && a.share.state == SHARING && !a.share.busy && !a.share.queue.is_empty() {
+        if a.share.key.is_empty() {
+            a.share.busy = true
+            a.tell(["mail", "/join", "", "share-join"])
+            return
+        }
+        let id = a.share.queue.pop() ?? return
+        let line = if a.log.find(id) is .Some(i) { a.log.entries[i].shared() } else { Option<str>.None }
+        if line is .Some(text) {
+            a.share.busy = true
+            a.share.sending = move id
+            a.tell(["mail", "/play", "${a.share.key}\n$text", "share-play"])
+        }
+    }
+}
+
+pub fn App.sharing_reply(mut a: App, tag: str, status: i64, body: str) {
+    if tag == "share-forget" {
+        let gone = status == 200
+        if gone { a.share = Sharing { open: a.share.open, state: NOT_SHARING } }
+        a.share.note = if gone { "Every play you shared is deleted." } else { "The server did not answer. Try again later." }
+        a.save_sharing()
+        a.draw_sharing()
+        return
+    }
+    if !a.share.busy { return }
+    a.share.busy = false
+    let id = std.mem.take(mut a.share.sending)
+    if tag == "share-join" {
+        if status != 200 || body.len() != 32 { return }
+        a.share.key = body.clone()
+        a.draw_sharing()
+    } else if status == 401 {
+        // The server no longer knows this player.
+        a.share.key = ""
+        if a.share.state == SHARING { a.share.queue.push(move id) }
+    } else if status != 200 && status != 400 {
+        // Offline, or enough for today. It goes the next time the game opens or another play is rated.
+        if !id.is_empty() && a.share.state == SHARING { a.share.queue.push(move id) }
+        a.save_sharing()
+        return
+    }
+    a.save_sharing()
+    a.send_shared()
+}
+
+pub fn App.sharing_event(mut a: App, act: str) {
+    if !a.share.open { return }
+    a.share.note = ""
+    match act {
+        "yes" => {
+            a.share.state = SHARING
+            a.send_shared()
+        }
+        "no" => {
+            a.share.state = NOT_SHARING
+            a.share.queue.clear()
+        }
+        "forget" => {
+            if !a.share.key.is_empty() { a.tell(["ask", "confirm", "Delete every play you shared? This cannot be undone.", "", "unshare"]) }
+            return
+        }
+        _ => return
+    }
+    a.save_sharing()
+    a.draw_sharing()
+}
+
+/// The player said yes to deleting. Nothing more is sent, even if the server cannot be reached now.
+pub fn App.unshare(mut a: App) {
+    a.share.state = NOT_SHARING
+    a.share.queue.clear()
+    a.save_sharing()
+    a.tell(["mail", "/forget", a.share.key.clone(), "share-forget"])
+}
+
+fn App.draw_sharing(mut a: App) {
+    a.tell(["html", "shAsk", a.sharing_ask()])
+    a.tell(["html", "shLine", a.sharing_line()])
+}
+
+fn sh(act: str, label: str) -> str { "<button data-sh='$act'>$label</button>" }
+const WHAT_IS_SENT: str = "your rating, the song and its map, how early or late you tapped, and phone or computer. Never your name, your notes or your own songs."
+
+/// Asked once, on the card, after a rating.
+pub fn App.sharing_ask(a: App) -> str {
+    if !a.share.open || a.share.state != UNASKED { return "" }
+    "<b>Share your rated plays?</b><p>It helps make better maps. This is sent: $WHAT_IS_SENT You can stop or delete them any time.</p><div>${sh("yes", "Share my plays")}${sh("no", "No thanks")}</div>"
+}
+
+/// On the song menu: what happens now, and how to change it.
+pub fn App.sharing_line(a: App) -> str {
+    if !a.share.open { return "" }
+    let on = a.share.state == SHARING
+    let now = if !a.share.note.is_empty() { a.share.note.clone() } else if on { "Your rated plays are shared." } else { "Your plays stay on this device." }
+    "<b>$now</b><p>${if on { "This is sent: " } else { "If you share them, this is sent: " }}$WHAT_IS_SENT</p><div>${if on { sh("no", "Stop sharing") } else { sh("yes", "Share my plays") }}${if a.share.key.is_empty() { "" } else { sh("forget", "Delete what I shared") }}</div>"
+}
+
+const KEY: str = "0123456789abcdef0123456789abcdef"
+
+/// The game after one rated play of a song. The server exists, and nobody has been asked yet.
+priv fn after_a_play(song: str) -> App {
+    let a = App.new(7)
+    a.share.open = true
+    let core = "\"song\":{\"id\":\"$song\"},\"start\":0,\"device\":\"iPhone\",\"gen\":{\"action\":\"whole\",\"seed\":1,\"name\":\"My secret\",\"mix\":{\"grip\":3},\"edited\":false},\"pads\":[\"R\",\"BR+L\",\"-\"],\"result\":{\"finished\":true,\"hits\":[[12],[-3,8],null]}"
+    let e = try { read_entry(std.json.Cursor.new("{\"id\":\"0123456789abcdef\",$core}"))? } catch { std.json.Bad { .. } => return a }
+    e.verdict = 1
+    e.note = "call me on 555"
+    a.log.entries.push(move e)
+    a
+}
+priv fn App.sent(mut a: App) -> str {
+    let text = text_of(a.out)
+    a.out = std.bytes.Bytes.new()
+    text
+}
+
+test "a play is sent after a yes, once, and carries no name or note" {
+    let a = after_a_play("paris-cc")
+    a.share_play("0123456789abcdef")
+    assert a.sent() == ""
+    a.sharing_event("yes")
+    a.share_play("0123456789abcdef")
+    assert a.sent().contains("\"mail\",\"/join\"")
+    a.sharing_reply("share-join", 200, KEY)
+    let text = a.sent()
+    assert text.contains("$KEY\\n1 0123456789abcdef 1 paris-cc 0 1 iPhone 223222222 1 0 R,BR+L,- 12,-3/8,_")
+    assert !text.contains("secret") && !text.contains("555")
+    a.sharing_reply("share-play", 200, "kept")
+    assert !a.sent().contains("mail") && a.share.queue.is_empty()
+}
+
+test "a song from the player's own device is never sent" {
+    let a = after_a_play("own-song")
+    a.share = Sharing { open: true, state: SHARING, key: KEY.clone() }
+    a.share_play("0123456789abcdef")
+    assert !a.sent().contains("mail")
+}
+
+test "a play waits when the server is away, and stopping forgets it" {
+    let a = after_a_play("paris-cc")
+    a.share = Sharing { open: true, state: SHARING, key: KEY.clone() }
+    a.share_play("0123456789abcdef")
+    a.sharing_reply("share-play", 0, "")
+    assert a.share.queue.len() == 1
+    a.sharing_event("no")
+    let _ = a.sent()
+    a.share_play("0123456789abcdef")
+    a.send_shared()
+    assert a.share.queue.is_empty() && !a.sent().contains("mail")
+}
+
+test "deleting stops at once, and keeps the key until the server has done it" {
+    let a = after_a_play("paris-cc")
+    a.share = Sharing { open: true, state: SHARING, key: KEY.clone(), queue: ["0123456789abcdef"] }
+    a.unshare()
+    assert a.sent().contains("\"mail\",\"/forget\",\"$KEY\"")
+    a.sharing_reply("share-forget", 0, "")
+    assert a.share.state == NOT_SHARING && a.share.key == KEY
+    a.sharing_reply("share-forget", 200, "forgotten")
+    assert a.share.key.is_empty()
+}
+
+test "the server knows exactly the songs the public game has" {
+    assert SONGS.len() == plays.SONGS.len()
+    for s in SONGS { assert std.slice.any(plays.SONGS, { x => x == s.id }) }
+}

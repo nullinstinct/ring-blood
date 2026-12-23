@@ -1,0 +1,63 @@
+/// What many players say together. Nobody counts more than once, however much they send.
+namespace plays
+
+/// A player's say needs this many real plays, and an answer needs this many players.
+pub const FEWEST_PLAYS: u64 = 3
+pub const FEWEST_PLAYERS: i64 = 5
+const KINDS: [str; 9] = ["tap", "double", "grip", "sweep", "circle", "swing", "snap", "rest", "slide"]
+const LEVELS: [str; 4] = ["off", "a little", "normal", "a lot"]
+
+/// One player's rating of one thing.
+pub struct Ballot { about: str, player: str, verdict: i64 }
+pub struct Row { about: str, votes: [i64; 3] }
+pub fn Row.players(r: Row) -> i64 { r.votes[0] + r.votes[1] + r.votes[2] }
+
+/// Each player gets one vote on each thing: the middle one of all their ratings of it.
+pub fn count(move ballots: Vec<Ballot>) -> Vec<Row> {
+    ballots.sort_by({ a, b => a.about.cmp(b.about).then(a.player.cmp(b.player)).then(a.verdict.cmp(b.verdict)) })
+    let rows: Vec<Row> = []
+    let from: u64 = 0
+    while from < ballots.len() {
+        let to = from
+        while to < ballots.len() && ballots[to].about == ballots[from].about && ballots[to].player == ballots[from].player { to += 1 }
+        let vote = (ballots[(from + to) / 2].verdict - 1).to_u64()
+        let last = rows.len()
+        if last == 0 || rows[last - 1].about != ballots[from].about { rows.push(Row { about: ballots[from].about.clone(), votes: [0, 0, 0] }) }
+        let k = rows.len() - 1
+        rows[k].votes[vote] += 1
+        from = to
+    }
+    rows
+}
+
+/// What a play's rating is about: its song, and how much of each move was asked for.
+pub fn Play.ballots(p: Play, player: str) -> Vec<Ballot> {
+    let out = [Ballot { about: "song ${p.song}", player: player.clone(), verdict: p.verdict }]
+    if p.mix == "-" { return out }
+    for i in 0..KINDS.len() {
+        let level = std.num.parse_i64(p.mix[i..i + 1]) ?? 0
+        out.push(Ballot { about: "${KINDS[i]} ${LEVELS[level.to_u64()]}", player: player.clone(), verdict: p.verdict })
+    }
+    out
+}
+
+test "however many plays one player sends, they move each answer by one vote at most" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let ballots: Vec<Ballot> = []
+        for _ in 0..t.pick(30) { ballots.push(Ballot { about: "a${t.pick(3)}", player: "p${t.pick(6)}", verdict: 1 + t.pick(3).to_i64() }) }
+        let before = count(ballots.clone())
+        for _ in 0..t.pick(60) { ballots.push(Ballot { about: "a${t.pick(3)}", player: "troll", verdict: 1 + t.pick(3).to_i64() }) }
+        let fair = true
+        for new in count(move ballots) {
+            let old = [0i64, 0, 0]
+            for r in before { if r.about == new.about { old = r.votes } }
+            let more: i64 = 0
+            for i in 0..3u64 {
+                if new.votes[i] < old[i] { fair = false }
+                more += new.votes[i] - old[i]
+            }
+            if more > 1 { fair = false }
+        }
+        fair
+    }
+}

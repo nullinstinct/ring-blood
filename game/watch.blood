@@ -58,7 +58,7 @@ pub fn Bot.play(mut b: Bot, mut r: Run, mut s: Stage) {
     }
 }
 
-fn test_bot(skill: u64) -> Run {
+priv fn test_bot(skill: u64) -> Run {
     let r = test_run(1)
     let s = Stage.fresh(7)
     let b = Bot { skill, dice: Dice { state: 5 } }
