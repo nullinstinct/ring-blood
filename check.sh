@@ -10,6 +10,7 @@ trap 'rm -rf "$work"' EXIT
 sh guard.sh
 
 # Blood commands run one at a time: together in one workspace they can cancel each other.
+blood pkg fetch
 blood check
 
 # Lint warnings in our own code may only go down. Lower the number in lint-max when they do.
