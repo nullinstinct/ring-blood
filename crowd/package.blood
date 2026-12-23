@@ -1,0 +1,8 @@
+/// Reads shared plays and prints what the players say together.
+Package {
+    name: "crowd"
+    src: "."
+    entry: "crowd.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "plays", source: .Path { path: "../plays" } }]
+}

@@ -1,0 +1,66 @@
+/// crowd FILE   one play on each line: the player, a space, then the play as it was sent
+namespace crowd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run(std.os.args()) }
+}
+
+fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: crowd FILE")
+        return 2
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(args[0])? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("${args[0]}: cannot be read")
+        return 1
+    } }
+    std.sys.Stdio.eprintln(report(std.bytes.to_str(data) ?? ""))
+    0
+}
+
+fn report(text: str) -> str {
+    let (used, aside): (Vec<(str, plays.Play)>, Vec<str>) = ([], [])
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let at = line.find(" ") ?? line.len()
+        let play = line[std.num.min(at + 1, line.len())..line.len()].clone()
+        match plays.read(play) {
+            .Ok(p) => {
+                let odd = p.odd()
+                if odd.is_empty() { used.push((line[0..at].clone(), move p)) } else { aside.push(move odd) }
+            }
+            .Err(_) => aside.push("not a play")
+        }
+    }
+    let ballots: Vec<plays.Ballot> = []
+    let trusted: u64 = 0
+    for (player, p) in used {
+        let n: u64 = 0
+        for (other, _) in used { if other == player { n += 1 } }
+        if n < plays.FEWEST_PLAYS { continue }
+        trusted += 1
+        for b in p.ballots(player) { ballots.push(b.clone()) }
+    }
+    let out = "${trusted} plays counted, ${used.len() - trusted} from players with fewer than ${plays.FEWEST_PLAYS}, ${aside.len()} put aside\n"
+    let hidden: u64 = 0
+    for r in plays.count(move ballots) {
+        if r.players() < plays.FEWEST_PLAYERS {
+            hidden += 1
+            continue
+        }
+        out.push("${r.about}: ${r.players()} players, ${r.votes[0]} keep, ${r.votes[1]} meh, ${r.votes[2]} kill\n")
+    }
+    if hidden > 0 { out.push("${hidden} answers left out: fewer than ${plays.FEWEST_PLAYERS} players\n") }
+    out
+}
+
+test "one troll cannot make an answer, and five players can" {
+    let taps: Vec<str> = []
+    for i in 0..40u64 { taps.push(["12", "-30", "41", "-8"][i % 4].clone()) }
+    let play = "1 0123456789abcdef 1 paris-cc 0 1 iPhone - 1 0 R${",R".repeat(39)} ${std.text.join(taps, ",")}\n"
+    let text = ""
+    for _ in 0..500u64 { text.push("troll $play") }
+    assert !report(text).contains("keep")
+    for p in ["a", "b", "c", "d", "e"] { for _ in 0..3u64 { text.push("$p $play") } }
+    assert report(text).contains("song paris-cc: 6 players, 6 keep")
+}

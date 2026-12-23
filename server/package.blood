@@ -1,0 +1,9 @@
+/// The door of the server that keeps shared plays. The Worker asks this before it stores anything.
+Package {
+    name: "gate"
+    src: "."
+    entry: "gate.main"
+    caps: []
+    deps: [Dep { name: "plays", source: .Path { path: "../plays" } }]
+    ffi: Ffi { symbols: ["gate_*"] }
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["pages", "tape", "game", "replay", "attack", "home", "home/menu"]
+    members: ["pages", "tape", "game", "replay", "attack", "home", "home/menu", "plays", "server", "crowd"]
     toolchain: "0.0.19"
 }

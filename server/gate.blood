@@ -1,0 +1,10 @@
+namespace gate
+
+pub fn main() {}
+
+/// Is this text a play, written exactly as the game writes it? 1 for yes.
+@export("gate_play")
+pub fn gate_play(text: [u8]) -> u32 {
+    let line = std.bytes.to_str(text) ?? return 0
+    if plays.read(line) is .Ok(_) { 1 } else { 0 }
+}

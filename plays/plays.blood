@@ -1,0 +1,189 @@
+namespace plays
+
+/// Only the songs that come with the public game. A song someone added from their own device never leaves it.
+pub const SONGS: [str; 3] = ["paris-cc", "thinkaboutit-cc", "doyouright-cc"]
+pub const DEVICES: [str; 4] = ["computer", "iPhone", "iPad", "Android"]
+const PADS: [str; 7] = ["R", "BR", "BL", "L", "TL", "TR", "C"]
+/// The game counts a tap up to this many milliseconds early or late.
+const WINDOW: i64 = 230
+const MOST_BEATS: u64 = 1200
+/// The outer bands of one double: each of two circles tapped up to three times.
+const MOST_TAPS: u64 = 6
+
+pub struct Play {
+    id: str, rev: i64, song: str, start: i64, finished: bool, device: str
+    /// How much of each kind of move the player asked for, one digit each, or "-".
+    mix: str
+    /// 1 keep, 2 meh, 3 kill.
+    verdict: i64
+    /// One bit for each reason that was picked.
+    reasons: i64
+    pads: Vec<str>
+    /// For each beat how early or late each tap was. Nothing when the run never got there.
+    hits: Vec<Option<Vec<i64>>>
+}
+
+fn hits_text(hits: [Option<Vec<i64>>]) -> str {
+    let all: Vec<str> = []
+    for h in hits {
+        let .Some(taps) = h else {
+            all.push("_")
+            continue
+        }
+        let texts: Vec<str> = []
+        for ms in taps { texts.push("${ms}") }
+        all.push(if texts.is_empty() { "." } else { std.text.join(texts, "/") })
+    }
+    std.text.join(all, ",")
+}
+
+pub fn Play.line(p: Play) -> str {
+    "1 ${p.id} ${p.rev} ${p.song} ${p.start} ${if p.finished { "1" } else { "0" }} ${p.device} ${p.mix} ${p.verdict} ${p.reasons} ${std.text.join(p.pads, ",")} ${hits_text(p.hits)}"
+}
+
+fn only(text: str, allowed: str) -> bool {
+    for c in text.chars() {
+        let found = false
+        for d in allowed.chars() { if c == d { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn one_of(text: str, list: [str]) -> bool { std.slice.any(list, { x => x == text }) }
+
+/// How many circles a beat shows, or nothing when the text is not one the game writes.
+fn circles(beat: str) -> Option<i64> {
+    if beat == "-" { return .Some(0) }
+    let end = beat.len()
+    if beat.ends_with("~") { end -= 1 }
+    for mark in [">", "<", "{", "}"] {
+        if beat[0..end].ends_with(mark) {
+            end -= 1
+            break
+        }
+    }
+    let shown = beat[0..end].clone()
+    let strength = shown.split("!")
+    if strength.len() > 2 { return .None }
+    let pads = strength[0].split("+")
+    if pads.len() > 2 || (strength.len() == 2 && pads.len() != 2) { return .None }
+    for p in pads { if !one_of(p, PADS) { return .None } }
+    if strength.len() == 2 {
+        let n = std.num.parse_i64(strength[1]) ?? return .None
+        if n < 1 || n > 99 || strength[1] != "${n}" { return .None }
+    }
+    .Some(pads.len().to_i64())
+}
+
+fn number(text: str, lo: i64, hi: i64) -> Option<i64> {
+    let n = std.num.parse_i64(text) ?? return .None
+    if n < lo || n > hi { .None } else { .Some(n) }
+}
+
+/// Read one line. The error says which part is wrong.
+pub fn read(line: str) -> Result<Play, str> {
+    let q = line.split(" ")
+    if q.len() != 12 || q[0] != "1" { return .Err("shape") }
+    if q[1].len() != 16 || !only(q[1], "0123456789abcdef") { return .Err("id") }
+    let rev = number(q[2], 1, 999999) ?? return .Err("rev")
+    if !one_of(q[3], SONGS) { return .Err("song") }
+    let start = number(q[4], 0, 9999) ?? return .Err("start")
+    let finished = number(q[5], 0, 1) ?? return .Err("finished")
+    if !one_of(q[6], DEVICES) { return .Err("device") }
+    if q[7] != "-" && (q[7].len() != 9 || !only(q[7], "0123")) { return .Err("mix") }
+    let verdict = number(q[8], 1, 3) ?? return .Err("verdict")
+    let reasons = number(q[9], 0, 511) ?? return .Err("reasons")
+    let (beats, taps) = (q[10].split(","), q[11].split(","))
+    if beats.len() > MOST_BEATS || beats.len() != taps.len() { return .Err("beats") }
+    let pads: Vec<str> = []
+    let hits: Vec<Option<Vec<i64>>> = []
+    for i in 0..beats.len() {
+        let shown = circles(beats[i]) ?? return .Err("pads")
+        pads.push(beats[i].clone())
+        if taps[i] == "_" {
+            hits.push(.None)
+            continue
+        }
+        if shown == 0 { return .Err("a tap on a rest") }
+        let list: Vec<i64> = []
+        if taps[i] != "." { for t in taps[i].split("/") { list.push(number(t, -WINDOW, WINDOW) ?? return .Err("hits")) } }
+        if list.len() > MOST_TAPS { return .Err("hits") }
+        hits.push(.Some(move list))
+    }
+    let p = Play {
+        id: q[1].clone(), rev, song: q[3].clone(), start, finished: finished == 1, device: q[6].clone(), mix: q[7].clone(), verdict, reasons, pads: move pads, hits: move hits
+    }
+    // There is one way to write a play. Anything else ("+5", "007") is not from the game.
+    if p.line() != line { return .Err("spelling") }
+    .Ok(move p)
+}
+
+/// Why this play says nothing about the map, or "" when it does.
+pub fn Play.odd(p: Play) -> str {
+    let (asked, hit) = (0i64, 0i64)
+    let all: Vec<i64> = []
+    for h in p.hits {
+        let .Some(taps) = h else { continue }
+        asked += 1
+        if !taps.is_empty() { hit += 1 }
+        for ms in taps { all.push(ms) }
+    }
+    if asked < 16 { return "too short" }
+    if hit * 4 < asked { return "hardly played" }
+    let mean = 0.0
+    for ms in all { mean += ms.to_f64() / all.len().to_f64() }
+    let away = 0.0
+    for ms in all { away += (ms.to_f64() - mean).abs() / all.len().to_f64() }
+    if away < 4.0 { return "too exact for a hand" }
+    ""
+}
+
+const GOOD: str = "1 0123456789abcdef 2 paris-cc 0 1 iPhone 222012200 1 5 R,BR+L!45,-,TL>,C~ 12,-3/8,_,.,_"
+
+test "a play reads back as it was written" {
+    assert read(GOOD) is .Ok(p) && p.line() == GOOD
+}
+
+test "nothing the game would not write gets in" {
+    for (old, new) in [
+        ("1 0", "2 0"), ("abcdef", "ABCDEF"), (" 2 ", " 0 "), (" 2 ", " +2 "), ("paris-cc", "my-secret-song"), ("iPhone", "<b>hi</b>"), ("222012200", "922012200")
+        (" 1 5 ", " 4 5 "), (" 1 5 ", " 1 512 "), ("R,", "Q,"), ("!45", "!045"), ("BR+L!45", "BR!45"), ("BR+L!45", "BR+L+C"), ("TL>", "TL><"), ("12,-3", "231,-3"), ("12,-3", "012,-3")
+        ("8,_,.,_", "8,5,.,_"), (",_,.,_", ",_,."), ("12,", "1/2/3/4/5/6/7,"), (" 5 ", " 5  "), ("12,", "';DROP,")
+    ] {
+        let text = GOOD.replace(old, new)
+        assert text != GOOD
+        assert read(text) is .Err(_)
+    }
+}
+
+test "damaged text is refused or is a real play, and never a crash" {
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let at = t.pick(GOOD.len())
+        let text = "${GOOD[0..at]}${t.ascii(6)}${GOOD[std.num.min(GOOD.len(), at + t.pick(4))..GOOD.len()]}"
+        match read(text) {
+            .Ok(p) => p.line() == text
+            .Err(_) => true
+        }
+    }
+}
+
+/// Forty beats, tapped the same few ways again and again.
+fn why_odd(taps: [str]) -> str {
+    let (pads, hits): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..40u64 {
+        pads.push("R")
+        hits.push(taps[i % taps.len()].clone())
+    }
+    match read("1 0123456789abcdef 1 paris-cc 0 1 iPhone - 1 0 ${std.text.join(pads, ",")} ${std.text.join(hits, ",")}") {
+        .Ok(p) => p.odd()
+        .Err(why) => why
+    }
+}
+
+test "plays that say nothing about a map are put aside" {
+    assert why_odd(["12", "-30", "41", "-8"]) == ""
+    assert why_odd(["7"]) == "too exact for a hand"
+    assert why_odd([".", ".", ".", ".", "30"]) == "hardly played"
+    assert why_odd(["_", "_", "_", "30"]) == "too short"
+}
