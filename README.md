@@ -4,7 +4,9 @@ A rhythm game rewritten in [Blood](https://blood-lang.org) (`v0.0.19`) compiling
 
 Early WIP — the core engine is in place; mechanics, performance, and visuals are still evolving.
 
-**Play:** https://nullinstinct.github.io/ring-blood/
+**Play:** https://nullinstinct.github.io/ring-blood/ · **[Watch demo video](https://nullinstinct.github.io/ring-blood/demo.mp4)**
+
+<a href="https://nullinstinct.github.io/ring-blood/demo.mp4"><img src="docs/preview.png" alt="Ring in Blood demo" width="280"></a>
 
 Read `main.blood`, `draw.blood`, `swarm.blood`, and `docs/blood.js` if you want to see how it fits together.
 
