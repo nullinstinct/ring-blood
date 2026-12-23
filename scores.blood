@@ -1,0 +1,124 @@
+/// The scoreboard: the five best finished runs of each song, kept on this device. Opening it mid-song pauses the run.
+namespace ring
+
+pub struct Best { song: str, score: i64, perfects: i64, level: u64 }
+const LEVEL_NAME: [str; 3] = ["Easy", "Medium", "Hard"]
+const KEEP: u64 = 5
+
+/// Add a finished run and drop anything below that song's top five. Returns its place, counting from 1, or 0.
+fn rank(mut list: Vec<Best>, move b: Best) -> u64 {
+    let place: u64 = 1
+    let last: Option<u64> = .None
+    let same: u64 = 0
+    for i in 0..list.len() {
+        if list[i].song != b.song { continue }
+        same += 1
+        if list[i].score >= b.score { place += 1 }
+        let worst = if last is .Some(k) { list[i].score < list[k].score } else { true }
+        if worst { last = .Some(i) }
+    }
+    if place > KEEP { return 0 }
+    if same >= KEEP && last is .Some(k) { forget(mut list, k) }
+    list.push(move b)
+    place
+}
+
+pub fn App.add_score(mut a: App, r: Run) {
+    if a.bot.is_some() || !a.plan.pattern.is_empty() || !a.plan.moves.is_empty() || a.plan.excerpt.is_some() || a.plan.from != 0 || r.score == 0 { return }
+    let place = rank(mut a.scores, Best { song: r.song.id.clone(), score: r.score, perfects: r.perfects, level: a.plan.level })
+    if place == 0 { return }
+    a.message = if place == 1 { "New best: ${commas(r.score)} points." } else { "Number ${place} on your scoreboard." }
+    a.save_scores()
+}
+
+fn App.save_scores(mut a: App) {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"runs\":[")
+    for i in 0..a.scores.len() {
+        let b = a.scores[i]
+        o.push_str(if i == 0 { "{\"song\":" } else { ",{\"song\":" })
+        quote(mut o, b.song)
+        o.push_str(",\"score\":${b.score},\"perfects\":${b.perfects},\"level\":${b.level}}")
+    }
+    o.push_str("]}")
+    a.tell(["store", "scores", text_of(o)])
+}
+
+pub fn App.read_scores(mut a: App, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let .Some(list) = std.json.Cursor.new(text).opt_field("runs")? else { return }
+    while list.next_elem()? is .Some(q) {
+        let b = Best { song: q.str_or("song", "")?, score: q.i64_or("score", 0)?, perfects: q.i64_or("perfects", 0)?, level: std.num.clamp(q.i64_or("level", 1)?, 0, 2).to_u64() }
+        if b.score > 0 && a.scores.len() < 200 { let _ = rank(mut a.scores, move b) }
+    }
+}
+
+fn App.board_html(a: App) -> str {
+    let song = a.track()
+    let order: Vec<u64> = []
+    for i in 0..a.scores.len() { if a.scores[i].song == song.id { order.push(i) } }
+    order.sort_by({ x, y => a.scores[y].score.cmp(a.scores[x].score) })
+    let h = "<div id='v25'><h1>Scoreboard</h1><p>${esc(song.name)} · this device</p>"
+    if a.run is .Some(r) { h.push("<section class='v25Card v25Result'><small>Paused</small><div><span><b>${commas(r.score)}</b>points</span><span><b>${r.best}</b>best streak</span><span><b>${r.perfects}</b>perfect</span></div></section>") }
+    h.push("<ol id='leaders'>")
+    for i in 0..order.len() {
+        let b = a.scores[order[i]]
+        h.push("<li><span>${i + 1}</span><b>${commas(b.score)}</b><small>${LEVEL_NAME[b.level]} · ${b.perfects} perfect</small></li>")
+    }
+    h.push("</ol>")
+    if order.is_empty() { h.push("<p>Finish the whole song to set your first score.</p>") }
+    h.push("<div class='row'>")
+    if !order.is_empty() { h.push(button("clearScores", "Reset song scores", "")) }
+    if a.run.is_some() { h.push(button("endRun", "End run", "")) }
+    h.push("${button("closeBoard", if a.run.is_some() { "Resume" } else { "Done" }, "primary")}</div></div>")
+    h
+}
+
+/// Open over a run, which waits, or over a menu.
+pub fn App.open_board(mut a: App) {
+    if a.board || a.busy != IDLE { return }
+    a.board = true
+    if a.run.is_some() { a.tell(["pause"]) }
+    a.tell(["view", a.board_html(), ""])
+}
+
+pub fn App.board_event(mut a: App, act: str) {
+    match act {
+        "closeBoard" => {
+            a.board = false
+            if a.run.is_some() {
+                a.silent = 0.0
+                a.tell(["panel", ""])
+                a.tell(["resume"])
+            } else { a.show(false) }
+        }
+        "endRun" => {
+            a.board = false
+            a.finish(STOPPED)
+        }
+        "clearScores" => a.tell(["ask", "confirm", "Clear every saved score for ${a.track().name}?", "", "clearScores"])
+        _ => {}
+    }
+}
+
+pub fn App.clear_scores(mut a: App) {
+    let id = a.track().id
+    a.scores.retain({ b => b.song != id })
+    a.save_scores()
+    if a.board { a.tell(["view", a.board_html(), ""]) }
+}
+
+test "only the five best runs of each song stay" {
+    let list: Vec<Best> = []
+    for i in 0..9i64 { let _ = rank(mut list, Best { song: "a", score: 100 * ((i * 4) % 9 + 1), perfects: 0, level: 1 }) }
+    let _ = rank(mut list, Best { song: "b", score: 5, perfects: 0, level: 0 })
+    let n: u64 = 0
+    for b in list {
+        if b.song == "a" {
+            n += 1
+            assert b.score >= 500
+        }
+    }
+    assert n == 5 && list.len() == 6
+    assert rank(mut list, Best { song: "a", score: 1, perfects: 0, level: 1 }) == 0
+}

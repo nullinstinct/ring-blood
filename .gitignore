@@ -1,0 +1,6 @@
+.blood/
+*.wasm
+!docs/ring.wasm
+.DS_Store
+web/ear/ort.*
+web/ear/model.bin

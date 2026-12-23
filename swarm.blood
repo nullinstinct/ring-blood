@@ -1,0 +1,107 @@
+/// A few thousand sparks orbiting the ring, four at a time with SIMD. The song pushes them out, hits blast them.
+/// Each one lives in polar form (angle, distance), so the physics needs no sine or cosine; the GPU does that part.
+namespace ring
+
+pub const SPARKS: u64 = 6144
+const LANES: u64 = 4
+
+pub struct Swarm { a: Vec<f32> = [], r: Vec<f32> = [], va: Vec<f32> = [], vr: Vec<f32> = [], hot: Vec<f32> = [] }
+
+fn all4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// Round to the nearest whole number. Blood has no SIMD floor yet, but at this size a float has no room for fractions,
+/// so adding and taking away the same big number rounds for free.
+fn nearest(x: simd<f32, 4>) -> simd<f32, 4> { (x + all4(12582912.0)) - all4(12582912.0) }
+
+/// A cheap sine: two parabolas. Good to 6%, which nobody can see in smoke.
+fn wavy(x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = x * all4(0.15915494)
+    let u = (t - nearest(t)) * all4(2.0)
+    u * (all4(1.0) - std.simd.f32x4.abs(u)) * all4(4.0)
+}
+
+pub fn Swarm.fill(mut w: Swarm, mut dice: Dice) {
+    for i in 0..SPARKS {
+        w.a.push(((dice.next() * 2.0 - 1.0) * std.f64.PI).to_f32())
+        w.r.push((1.3 + dice.next() * 0.5).to_f32())
+        w.va.push(0.0)
+        w.vr.push(0.0)
+        w.hot.push(0.0)
+    }
+}
+
+/// Push everything near angle `at` outward. `k` is how hard.
+pub fn Swarm.blast(mut w: Swarm, at: f32, k: f32, middle: bool) {
+    let i: u64 = 0
+    while i < SPARKS {
+        let a = std.simd.f32x4.load_slice(w.a.view_of(), i)
+        let d = (a - all4(at)) * all4(0.15915494)
+        let e = (d - nearest(d)) * all4(6.2831853)
+        let near = if middle { all4(0.45) } else { all4(1.0) / (all4(1.0) + e * e * all4(9.0)) }
+        let vr = std.simd.f32x4.load_slice(w.vr.view_of(), i) + near * all4(2.6 * k)
+        let va = std.simd.f32x4.load_slice(w.va.view_of(), i) + e * near * all4(2.2 * k)
+        let hot = std.simd.f32x4.load_slice(w.hot.view_of(), i) + near * all4(0.9 * k)
+        std.simd.f32x4.store_slice(vr, mut w.vr, i)
+        std.simd.f32x4.store_slice(va, mut w.va, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.min(hot, all4(1.6)), mut w.hot, i)
+        i += LANES
+    }
+}
+
+/// Move every spark by `dt` seconds. `bars` is the song's 64 loudness bands, `drive` how hot the run is.
+pub fn Swarm.step(mut w: Swarm, dt: f32, t: f32, drive: f32, bars: [f32]) {
+    let slow = all4(1.0 / (1.0 + dt * 2.6))
+    let cool = all4(1.0 / (1.0 + dt * 2.2))
+    let step = all4(dt)
+    let i: u64 = 0
+    while i < SPARKS {
+        let a = std.simd.f32x4.load_slice(w.a.view_of(), i)
+        let r = std.simd.f32x4.load_slice(w.r.view_of(), i)
+        let va = std.simd.f32x4.load_slice(w.va.view_of(), i)
+        let vr = std.simd.f32x4.load_slice(w.vr.view_of(), i)
+        // Bass at the bottom, treble at the top, the same on both sides.
+        let turn = std.simd.f32x4.abs((a * all4(0.15915494)) + all4(0.25))
+        let up = std.simd.f32x4.abs(all4(1.0) - std.simd.f32x4.abs(turn * all4(2.0) - all4(1.0)))
+        let push = std.simd.f32x4.from_array([loud(bars, up, 0), loud(bars, up, 1), loud(bars, up, 2), loud(bars, up, 3)])
+        // Every spark has its own orbit, so the crowd has depth.
+        let own = std.simd.f32x4.from_array([orbit(i), orbit(i + 1), orbit(i + 2), orbit(i + 3)])
+        let home = all4(1.33) + own * (all4(0.34 + 0.30 * drive) + push * all4(1.1))
+        let swirl = wavy(a * all4(3.0) + r * all4(4.0) - all4(t * 0.9)) + wavy(a * all4(7.0) - r * all4(9.0) + all4(t * 1.7)) * all4(0.6)
+        let vr2 = (vr + ((home - r) * all4(16.0) + swirl * all4(0.7 + 0.8 * drive)) * step) * slow
+        let want = (all4(0.28 + 0.8 * drive) + own * all4(0.55) + push * all4(0.35)) / r
+        let va2 = (va + ((want - va) * all4(1.8) + swirl * all4(0.16)) * step) * slow
+        let a2 = (a + va2 * step) * all4(0.15915494)
+        let r2 = std.simd.f32x4.clamp(r + vr2 * step, 0.2, 5.0)
+        let hot = std.simd.f32x4.load_slice(w.hot.view_of(), i) * cool
+        std.simd.f32x4.store_slice((a2 - nearest(a2)) * all4(6.2831853), mut w.a, i)
+        std.simd.f32x4.store_slice(r2, mut w.r, i)
+        std.simd.f32x4.store_slice(va2, mut w.va, i)
+        std.simd.f32x4.store_slice(vr2, mut w.vr, i)
+        std.simd.f32x4.store_slice(hot, mut w.hot, i)
+        i += LANES
+    }
+}
+
+@inline fn orbit(i: u64) -> f32 {
+    let f = i.to_f32() * 0.618034
+    let u = f - f.floor()
+    u * u
+}
+@inline fn loud(bars: [f32], up: simd<f32, 4>, k: u64) -> f32 {
+    bars[std.num.min(47u64, (std.simd.f32x4.lane(up, k) * 46.0).to_u64())]
+}
+
+test "sparks stay near the ring and finite through loud music and hits" {
+    let w = Swarm {}
+    let dice = Dice { state: 7 }
+    w.fill(mut dice)
+    let bars: [f32; 64] = [0.8; 64]
+    for i in 0..600u64 {
+        if i % 20 == 0 { w.blast((i % 6).to_f32() - 3.0, 1.5, i % 40 == 0) }
+        w.step(0.016, i.to_f32() * 0.016, 1.0, bars)
+    }
+    for i in 0..SPARKS {
+        assert w.r[i] >= 0.2 && w.r[i] <= 5.0
+        assert w.a[i] >= -3.15 && w.a[i] <= 3.15 && w.va[i] == w.va[i]
+    }
+}

@@ -1,0 +1,105 @@
+/// The Mechanics page: one short drill for each move. One tap plays it, then you rate it.
+namespace ring
+
+struct Drill { name: str, kind: u8, text: str, seq: Vec<Move> }
+const HOLD_LOOK: u8 = 9
+
+fn pair(a: u8, b: u8) -> Move { Move { kind: DOUBLE, a, b, n: 100 } }
+fn wait(n: i64) -> Move { Move { kind: REST, n } }
+fn grip(a: u8, b: u8) -> Move { Move { kind: GRIP, a, b, n: 3 } }
+fn round(a: u8, x: i64, n: i64, y: i64) -> Move { Move { kind: CIRCLE, a, x, n, y } }
+fn slide(a: u8, x: i64, y: i64) -> Move { Move { kind: SLIDE, a, x, n: 2, y } }
+fn sweep(left: bool, x: i64) -> Move { Move { kind: SWEEP, left, x } }
+fn swing(x: i64, y: i64) -> Move { Move { kind: SWING, x, y, n: 2 } }
+fn snap(a: u8) -> Move { Move { kind: SNAP, a, x: 1, n: 2 } }
+fn times(seq: [Move], n: u64) -> Vec<Move> {
+    let out: Vec<Move> = []
+    for _ in 0..n { for m in seq { out.push(m) } }
+    out
+}
+
+/// Each is 32 beats. No pad comes twice in a row, and no tap repeats straight into a double.
+fn drills() -> Vec<Drill> {
+    let wide = pair(L, R)
+    let down = pair(TL, BR)
+    let up = pair(BL, TR)
+    let c = tap(C)
+    [
+        Drill { name: "Doubles", kind: DOUBLE, text: "Two circles at once, one thumb each.", seq: times([c, wide, c, down, c, wide, c, up, c, down, c, up, c, wide, c, wide], 2) }
+        Drill { name: "Doubles with a run-up", kind: DOUBLE, text: "Three taps lead into every double.", seq: times([c, wide, tap(TL), tap(R), tap(BL), wide, tap(TR), tap(L), tap(BR), up, tap(TL), tap(R), tap(L), down, tap(TR), tap(L)], 2) }
+        Drill { name: "Grip", kind: GRIP, text: "Press the pink circle, flick it across, and catch it on the other side.", seq: [grip(R, L), c, tap(TL), tap(TR), c, grip(L, R), c, tap(TR), tap(TL), c, grip(TL, TR), c, tap(R), tap(L), c, grip(TR, TL), c, tap(L), tap(R), c] }
+        Drill { name: "Circle", kind: CIRCLE, text: "Run all the way round the ring, then back.", seq: times([round(TR, 1, 6, 0), c, tap(TR), round(TL, 0, 6, 0), c, tap(TL)], 2) }
+        Drill { name: "Circle with middle taps", kind: CIRCLE, text: "Round the ring, with the middle between every step.", seq: times([round(TR, 1, 4, 1), round(TL, 0, 4, 1)], 2) }
+        Drill { name: "Sweep", kind: SWEEP, text: "Middle, double, then two taps up one side.", seq: times([sweep(false, 0), sweep(true, 0), sweep(false, 1), sweep(true, 1)], 2) }
+        Drill { name: "Swing", kind: SWING, text: "Side to side, thumb after thumb.", seq: times([swing(1, 0), swing(0, 0), swing(1, 0), swing(0, 1)], 2) }
+        Drill { name: "Snap-back", kind: SNAP, text: "Out to the edge and straight back to the middle.", seq: times([snap(TL), snap(L), snap(BL), snap(L)], 2) }
+        Drill { name: "Slide", kind: SLIDE, text: "Press the cyan circle, keep your thumb down and push the light round to the end.", seq: times([slide(TR, 1, 0), c, slide(TL, 0, 0), c, slide(BR, 0, 0), c, slide(BL, 1, 0), c], 2) }
+        Drill { name: "Two-thumb slide", kind: SLIDE, text: "Both thumbs slide at once, down one side each, then back up.", seq: times([slide(TR, 1, 1), c, slide(BR, 0, 1), c], 4) }
+        Drill { name: "Hold", kind: HOLD_LOOK, text: "Press the purple circle, keep it down, and let go when the ring closes.", seq: times([tap(TL), wait(2), tap(R), tap(L), wait(2), tap(TR), c, wait(2), tap(L), tap(R), wait(2), tap(TR)], 2) }
+        Drill { name: "Everything mixed", kind: TAP, text: "A bit of every move, one after the other.", seq: [sweep(false, 0), round(TL, 0, 4, 0), slide(TR, 1, 0), c, grip(R, L), tap(TR), wait(2), c, swing(0, 0), snap(L), tap(TL), wide, tap(TR), tap(L)] }
+    ]
+}
+
+/// Your latest rating of a drill, from the plays kept on this device.
+fn App.last_mark(a: App, name: str) -> str {
+    let i = a.log.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = a.log.entries[i]
+        if e.verdict > 0 && e.proto == "MP ${name}" { return ["", "👍", "😐", "👎"][e.verdict].clone() }
+    }
+    "▶"
+}
+
+pub fn App.drills_html(a: App) -> str {
+    let h = "<div class='labTop'><a href='${esc(a.home)}'>← Home</a><a href='#' data-act='menu'>Songs</a></div><h1>Mechanics</h1><p id='labMessage' role='status'>${if a.message.is_empty() { "Tap a move to play it. Each one is about half a minute." } else { a.message }}</p>"
+    if a.drill is .Some(i) { h.push("<h3>${drills()[i].name}</h3>") }
+    h.push("<div id='plSlot'>${a.card_html()}</div>")
+    if a.drill is .Some(_) {
+        h.push("<div class='row'>${button("drillAgain", "↻  Again", "")}${button("drillShow", "Show me", "")}${button("drillNext", "Next move", "primary")}</div>")
+    }
+    h.push("<select id='labSong' aria-label='Song'>${a.song_options(false)}</select><div class='mpList'>")
+    let i: u64 = 0
+    for d in drills() {
+        let colour = if d.kind == HOLD_LOOK { "#c08cff" } else { KIND_COLOUR[d.kind.to_u64()].clone() }
+        h.push("<button data-act='drill' data-i='${i}' style='--c:${colour}'><i></i><span><b>${d.name}</b><small>${d.text}</small></span><em>${a.last_mark(d.name)}</em></button>")
+        i += 1
+    }
+    h.push("</div>")
+    h
+}
+
+pub fn App.play_drill(mut a: App, i: u64) {
+    let all = drills()
+    if i >= all.len() { return }
+    let song = a.track()
+    let seq = times(all[i].seq, 2)
+    let start = a.ed.start_in(song)
+    let room = song.beats() - 1 - start / 2
+    // A drill that would run off the end of a short song starts earlier instead.
+    if room < beats_in(seq) { start = std.num.max(0i64, (song.beats() - 1 - beats_in(seq)) / 4 * 8) }
+    let end = std.num.min(song.beats() * 2 - 2, start + 2 * (beats_in(seq) - 1))
+    // The play log describes whatever the editor holds, so lend it the drill for a moment.
+    let kept = (std.mem.replace(mut a.ed.seq, seq.clone()), a.ed.start, a.ed.part, a.ed.looping, a.ed.made.clone())
+    a.ed.start = start
+    a.ed.part = .None
+    a.ed.looping = false
+    a.ed.made = Made { action: "load", seed: 0, name: all[i].name.clone(), hash: hash(moves_text(seq, true)) }
+    a.log_start("MP ${all[i].name}", true)
+    a.ed.start = kept.1
+    a.ed.part = kept.2
+    a.ed.looping = kept.3
+    a.ed.made = kept.4.clone()
+    a.ed.seq = kept.0.clone()
+    a.drill = .Some(i)
+    a.play(Plan { moves: move seq, start, excerpt: .Some((start, end)), level: 1, holds: true })
+}
+
+test "every drill is 32 beats, and a clean player lands all of it" {
+    for d in drills() {
+        assert beats_in(d.seq) == 32
+        let r = slide_run(d.seq, true)
+        let _ = play_out(mut r, 2)
+        assert r.misses <= 1 && r.hits > 15
+    }
+}

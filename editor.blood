@@ -1,0 +1,1205 @@
+/// The ring editor: build a sequence of moves, watch or play it in the song, shuffle it, and keep it as a pattern.
+namespace ring
+
+pub struct Pattern { name: str, items: Vec<Move> = [], note: str = "", song: str = "", start: i64 = -1, updated: i64 = 1, deleted: bool = false }
+/// How the current sequence came about, for the play log.
+pub struct Made { action: str = "", seed: i64 = 0, name: str = "", hash: str = "" }
+struct Toast { title: str, detail: str, seed: i64 }
+@derive(Copy)
+struct Cell { beat: Beat, of: u64 }
+
+const WATCH: u8 = 0
+const LISTEN: u8 = 1
+const RECORD: u8 = 2
+struct Watch { mode: u8, from: i64, to: i64, t0: f64, end: f64, cells: Vec<Cell> = [], taps: Vec<(f64, u8)> = [], flash: Vec<(u8, f64)> = [], playing: bool = false }
+
+const TAB_EDIT: u8 = 0
+const TAB_ADD: u8 = 1
+const TAB_SONG: u8 = 2
+const TAB_LIBRARY: u8 = 3
+
+pub struct Editor {
+    seq: Vec<Move>, patterns: Vec<Pattern>, starts: Vec<(str, i64)> = [], start: i64 = 0
+    fill: f64 = 2.0, bars: f64 = 0.0, looping: bool = false, made: Made = Made {}
+    sel: u64 = 0, field: u64 = 0, part: Option<(u64, u64)> = .None, tab: u8 = TAB_EDIT, page: u64 = 0, by_move: bool = false
+    undo: Vec<Vec<Move>> = [], snap: Vec<Move> = [], msg: str = "", toast: Option<Toast> = .None
+    last_seed: i64 = 0, next_seed: i64 = 0, shuffles: i64 = 0, dice: Dice = Dice { state: 1 }
+    watch: Option<Watch> = .None, sync: str = "Checking sync…", waiting: bool = false, again: bool = false
+    asked: i64 = 0, made_name: str = ""
+}
+
+const KIND_NAME: [str; 9] = ["Tap", "Heavy double", "Grip", "Sweep", "Circle", "Swing", "Snap-back", "Rest", "Slide"]
+const KIND_SHORT: [str; 9] = ["Tap", "Dbl", "Grip", "Swp", "Circ", "Swg", "Snap", "Rest", "Sld"]
+pub const KIND_COLOUR: [str; 9] = ["#ffd84a", "#5fe08a", "#ff5fa8", "#4fa8ff", "#a77bff", "#ff9a3d", "#e8eef7", "#56657c", "#3fe6ff"]
+const FILLS: [f64; 7] = [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0]
+const LENGTHS: [f64; 7] = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+
+fn seeds() -> Vec<Pattern> {
+    let dbl = Move.fresh(DOUBLE)
+    let cross = Move { a: TL, b: BR, ..dbl }
+    let grip = Move.fresh(GRIP)
+    let round = Move { n: 6, ..Move.fresh(CIRCLE) }
+    [
+        Pattern { name: "Dave's Slam", items: [dbl, grip, cross] }
+        Pattern { name: "Thumb Dance", items: [Move.fresh(SWEEP), Move.fresh(SWING), cross] }
+        Pattern { name: "Rebound", items: [grip, tap(C), grip.reversed()] }
+        Pattern { name: "Build Tension", items: [tap(C), Move.fresh(REST), Move.fresh(REST), dbl], note: "Hold is not built yet: two rests stand in." }
+        Pattern { name: "Around the World", items: [round, Move { a: TL, x: 0, ..round }, grip] }
+        Pattern { name: "Drop Hammer", items: [dbl, Move { a: BL, b: TR, ..dbl }, grip, cross], note: "Split is not built yet: a double stands in." }
+    ]
+}
+
+pub fn Editor.new() -> Editor {
+    let dbl = Move.fresh(DOUBLE)
+    let grip = Move.fresh(GRIP)
+    let example: Vec<Move> = [tap(C), dbl, grip, Move { a: TL, b: BR, ..dbl }, tap(C), Move.fresh(CIRCLE), grip.reversed(), dbl, Move.fresh(REST)]
+    Editor { snap: example.clone(), seq: move example, patterns: seeds() }
+}
+
+pub fn read_pattern(c: std.json.Cursor) -> Option<Pattern> fails { std.json.Bad } {
+    let .Some(name) = c.opt_str("name")? else { return .None }
+    let .Some(updated) = c.opt_i64("updated")? else { return .None }
+    let .Some(items) = c.opt_field("items")? else { return .None }
+    .Some(Pattern {
+        name: move name, items: read_moves(items)?, note: c.opt_str("note")? ?? "", song: c.opt_str("song")? ?? "", start: c.opt_i64("start")? ?? -1
+        updated, deleted: c.opt_bool("deleted")? ?? false
+    })
+}
+
+pub fn Pattern.write(p: Pattern, mut o: std.bytes.Bytes) {
+    o.push_str("{\"name\":")
+    quote(mut o, p.name)
+    o.push_str(",\"items\":")
+    write_moves(mut o, p.items, true)
+    if !p.note.is_empty() {
+        o.push_str(",\"note\":")
+        quote(mut o, p.note)
+    }
+    if !p.song.is_empty() {
+        o.push_str(",\"song\":")
+        quote(mut o, p.song)
+    }
+    if p.start >= 0 { o.push_str(",\"start\":${p.start}") }
+    if p.deleted { o.push_str(",\"deleted\":true") }
+    o.push_str(",\"updated\":${p.updated}}")
+}
+
+fn write_patterns(mut o: std.bytes.Bytes, list: [Pattern]) {
+    o.push_str("[")
+    for i in 0..list.len() {
+        if i > 0 { o.push_str(",") }
+        list[i].write(mut o)
+    }
+    o.push_str("]")
+}
+
+/// Keep the newest copy of each pattern. Deletions travel as markers.
+pub fn Editor.merge(mut d: Editor, from: std.json.Cursor) fails { std.json.Bad } {
+    let list = from
+    while list.next_elem()? is .Some(c) {
+        let .Some(p) = read_pattern(c)? else { continue }
+        let at: Option<u64> = .None
+        for i in 0..d.patterns.len() { if d.patterns[i].name == p.name { at = .Some(i) } }
+        if at is .Some(i) {
+            if p.updated > d.patterns[i].updated { d.patterns[i] = move p }
+        } else {
+            d.patterns.push(move p)
+        }
+    }
+}
+
+pub fn Editor.read(mut d: Editor, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    d.looping = c.opt_bool("loop")? ?? false
+    let fill = c.opt_f64("fill")? ?? 2.0
+    for f in FILLS { if f == fill { d.fill = f } }
+    let bars = c.opt_f64("bars")? ?? 0.0
+    if bars > 0.0 && bars <= 1024.0 && (bars * 4.0).floor() == bars * 4.0 { d.bars = bars }
+    if c.opt_field("seq")? is .Some(q) { d.seq = read_moves(q)? }
+    if c.opt_field("patterns")? is .Some(q) {
+        d.patterns.clear()
+        d.merge(q)?
+    }
+    if c.opt_field("starts")? is .Some(q) { while q.next_field()? is .Some(f) { d.starts.push((f.key_str()?, f.value.as_i64()?)) } }
+    if c.opt_field("gen")? is .Some(g) && g.kind()? != std.json.Kind.Null {
+        d.made = Made { action: g.opt_str("action")? ?? "", seed: g.opt_i64("seed")? ?? 0, name: g.opt_str("name")? ?? "", hash: g.opt_str("hash")? ?? "" }
+    }
+    d.snap = d.seq.clone()
+}
+
+fn App.save_editor(mut a: App) {
+    let o = std.bytes.Bytes.new()
+    let d = a.ed
+    o.push_str("{\"bars\":${d.bars},\"fill\":${d.fill},\"loop\":${d.looping},\"seq\":")
+    write_moves(mut o, d.seq, true)
+    o.push_str(",\"starts\":{")
+    for i in 0..d.starts.len() {
+        if i > 0 { o.push_str(",") }
+        quote(mut o, d.starts[i].0)
+        o.push_str(":${d.starts[i].1}")
+    }
+    o.push_str("},\"patterns\":")
+    write_patterns(mut o, d.patterns)
+    o.push_str(",\"gen\":{\"action\":\"${d.made.action}\",\"seed\":${d.made.seed},\"name\":")
+    quote(mut o, d.made.name)
+    o.push_str(",\"hash\":\"${d.made.hash}\"}}")
+    a.tell(["store", "editor", text_of(o)])
+}
+
+/// Where the sequence starts in a song: the saved place, or its first drop.
+pub fn Editor.start_in(d: Editor, s: Song) -> i64 {
+    for q in d.starts { if q.0 == s.id { return q.1 } }
+    for m in s.landmarks() { if m.0 == "First drop" { return m.1 * 8 } }
+    32
+}
+fn Editor.set_start(mut d: Editor, id: str, at: i64) {
+    d.start = at
+    for q in mut d.starts {
+        if q.0 == id {
+            q.1 = at
+            return
+        }
+    }
+    d.starts.push((id.clone(), at))
+}
+
+fn Editor.cells(d: Editor) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for i in 0..d.seq.len() { for k in 0..d.seq[i].beats() { out.push(Cell { beat: d.seq[i].beat(k), of: i }) } }
+    out
+}
+/// The beats that Watch, Play and Loop cover.
+pub fn Editor.range(d: Editor) -> (i64, i64) {
+    if d.part is .Some(p) && p.1 < d.seq.len() { (offset(d.seq, p.0), offset(d.seq, p.1 + 1)) } else { (0, beats_in(d.seq)) }
+}
+/// How many beats a slow dot fills for on beat `i`, 0 for an ordinary one.
+pub fn Editor.slow(d: Editor, s: Song, b: Beat, i: i64) -> f64 { if b.slow && s.energy((d.start / 2 + i) / 4) == 0 { d.fill } else { 0.0 } }
+
+fn Editor.draft(d: Editor) -> Draft { Draft { seq: d.seq.clone(), start: d.start, fill: d.fill, bars: d.bars, part: d.part, sel: d.sel } }
+
+fn warnings(d: Editor) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.seq.len() {
+        let m = d.seq[i]
+        if m.kind == GRIP && m.a == m.b { out.push("${i + 1} · Grip throws to the same pad.") }
+        if m.kind == DOUBLE && m.a == m.b { out.push("${i + 1} · Double uses the same pad twice.") }
+    }
+    let cells = d.cells()
+    for i in 1..cells.len() {
+        let p = cells[i - 1].beat
+        let b = cells[i].beat
+        if p.rest || b.rest || !b.both() || p.both() || p.a == C || !b.has(p.a) { continue }
+        let text = "${cells[i].of + 1} · Repeats ${std.text.lower(PAD_NAME[p.a.to_u64()])} straight into a double."
+        if !out.contains(text) { out.push(text) }
+    }
+    out
+}
+
+// ---------- The picture of the ring ----------
+
+const INNER: f64 = 80.0
+const OUTER: f64 = 152.0
+const PADR: f64 = 22.0
+const WINDOW_MOVES: u64 = 20 // long sequences show this many at a time
+
+fn pad_xy(p: u8) -> (f64, f64) {
+    if p >= 6 { return (180.0, 180.0) }
+    let a = p.to_f64() * std.f64.PI / 3.0
+    (180.0 + INNER * std.f64.cos(a), 180.0 + INNER * std.f64.sin(a))
+}
+fn ring_xy(i: u64, n: u64) -> (f64, f64, f64) {
+    let a = i.to_f64() * std.f64.TAU / std.num.max(1u64, n).to_f64() - std.f64.PI / 2.0
+    (180.0 + OUTER * std.f64.cos(a), 180.0 + OUTER * std.f64.sin(a), a)
+}
+fn Editor.long(d: Editor) -> bool { d.seq.len() > WINDOW_MOVES }
+fn Editor.first_shown(d: Editor) -> u64 { if d.long() { std.num.min(d.page, (d.seq.len() - 1) / WINDOW_MOVES) * WINDOW_MOVES } else { 0 } }
+
+struct Section { name: str, bar: i64, energy: i64, i: u64, j: u64 }
+
+/// The song's sections and the moves inside each.
+fn Editor.sections(d: Editor, s: Song) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let marks = s.landmarks()
+    for k in 0..marks.len() {
+        let from = marks[k].1 * 4 - d.start / 2
+        let to = if k + 1 < marks.len() { marks[k + 1].1 * 4 - d.start / 2 } else { 1000000i64 }
+        let first: Option<u64> = .None
+        let last: u64 = 0
+        let at: i64 = 0
+        for i in 0..d.seq.len() {
+            if at >= from && at < to {
+                if first.is_none() { first = .Some(i) }
+                last = i
+            }
+            at += d.seq[i].beats()
+        }
+        if first is .Some(i) { out.push(Section { name: marks[k].0.clone(), bar: marks[k].1, energy: s.energy(marks[k].1), i, j: last }) }
+    }
+    out
+}
+
+fn short_mark(name: str) -> str {
+    match name {
+        "First drop" => "Drop 1"
+        "Second drop" => "Drop 2"
+        "Third drop" => "Drop 3"
+        "Main groove" => "Groove"
+        "Breakdown" => "Break"
+        _ => name.clone()
+    }
+}
+
+fn blank_pads(mut h: str) {
+    h.push("<circle cx='180' cy='180' r='110' fill='#0d1729' stroke='#3a4d6b' stroke-width='2'/>")
+    for p in ALL_PADS {
+        let (x, y) = pad_xy(p)
+        h.push("<g data-ch='pad' data-i='${p}' class='chPad'><circle cx='${px(x)}' cy='${px(y)}' r='22' fill='#18243a' stroke='#5a6f90' stroke-width='1.5'/></g>")
+    }
+}
+
+fn Editor.ring_svg(d: Editor, s: Song) -> str {
+    let h = "<svg id='chRing' viewBox='0 0 360 360'><circle cx='180' cy='180' r='152' fill='none' stroke='#22324a' stroke-width='1.5' stroke-dasharray='3 6'/>"
+    if d.long() && !d.by_move {
+        let list = d.sections(s)
+        for k in 0..list.len() {
+            let q = list[k]
+            let (x, y, _) = ring_xy(k, list.len())
+            let on = d.part is .Some(p) && p.0 == q.i && p.1 == q.j
+            let colour: [str; 3] = ["#6f86a8", "#4fa8ff", "#ff5fa8"]
+            h.push("<g class='chItem chSec${if on { " on" } else { "" }}' data-ch='section' data-i='${q.i}' data-j='${q.j}'><circle cx='${px(x)}' cy='${px(y)}' r='27' fill='transparent'/>")
+            h.push("<circle cx='${px(x)}' cy='${px(y)}' r='23' fill='${colour[q.energy.to_u64()]}' stroke='${if on { "#fff" } else { "#0b1424" }}' stroke-width='${if on { 3 } else { 2i64 }}'/>")
+            h.push("<text x='${px(x)}' y='${px(y - 1.0)}' class='lbl'>${short_mark(q.name)}</text><text x='${px(x)}' y='${px(y + 9.0)}' class='num'>${clock(s.time(q.bar * 8))}</text>")
+            h.push("<text x='${px(x)}' y='${px(y + 36.0)}' class='cnt'>${q.j - q.i + 1} moves</text></g>")
+        }
+        h.push("<g data-ch='view' class='chPage'><rect x='290' y='6' width='66' height='30' rx='15' fill='#172338' stroke='#40526e'/><text x='323' y='26' class='vw'>Moves</text></g>")
+        blank_pads(mut h)
+        h.push("<g id='chLive'></g></svg>")
+        return h
+    }
+    let w0 = d.first_shown()
+    let n = std.num.min(WINDOW_MOVES, d.seq.len() - w0)
+    let size = if n > 16 { 14.0 } else if n > 12 { 16.0 } else if n > 8 { 19.0 } else { 22.0f64 }
+    if d.long() {
+        h.push("<g data-ch='page' data-i='-1' class='chPage'><circle cx='22' cy='22' r='20' fill='#172338' stroke='#40526e'/><text x='22' y='29' class='pg'>‹</text></g>")
+        h.push("<g data-ch='page' data-i='1' class='chPage'><circle cx='338' cy='22' r='20' fill='#172338' stroke='#40526e'/><text x='338' y='29' class='pg'>›</text></g>")
+        h.push("<text x='22' y='56' class='hint'>${w0 + 1}–${w0 + n}</text><text x='338' y='56' class='hint'>of ${d.seq.len()}</text>")
+        h.push("<g data-ch='view' class='chPage'><rect x='276' y='324' width='80' height='30' rx='15' fill='#172338' stroke='#40526e'/><text x='316' y='344' class='vw'>Sections</text></g>")
+    }
+    if d.part is .Some(p) && n > 0 && p.1 >= w0 && p.0 < w0 + n {
+        let i = std.num.max(p.0, w0) - w0
+        let j = std.num.min(p.1, w0 + n - 1) - w0
+        let (x1, y1, a1) = ring_xy(i, n)
+        let (x2, y2, a2) = ring_xy(j, n)
+        if i == j {
+            h.push("<circle cx='${px(x1)}' cy='${px(y1)}' r='${px(size + 7.0)}' fill='none' stroke='#80f2df' stroke-width='4' stroke-opacity='.55'/>")
+        } else {
+            h.push("<path d='M${px(x1)} ${px(y1)}A152 152 0 ${if a2 - a1 > std.f64.PI { 1i64 } else { 0 }} 1 ${px(x2)} ${px(y2)}' fill='none' stroke='#80f2df' stroke-width='${px(size * 2.0 + 10.0)}' stroke-opacity='.16' stroke-linecap='round'/>")
+        }
+    }
+    let at = offset(d.seq, w0)
+    for k in 0..n {
+        let i = w0 + k
+        let m = d.seq[i]
+        let (x, y, _) = ring_xy(k, n)
+        let on = i == d.sel
+        let label = if d.slow(s, m.beat(0), at) > 0.0 { "Slow" } else if m.kind == CIRCLE && m.y != 0 { "Circ+" } else { KIND_SHORT[m.kind.to_u64()] }
+        let count = m.beats()
+        h.push("<g class='chItem${if on { " on" } else { "" }}' data-ch='pick' data-i='${i}'><circle cx='${px(x)}' cy='${px(y)}' r='${px(size + 6.0)}' fill='transparent'/>")
+        h.push("<circle cx='${px(x)}' cy='${px(y)}' r='${px(size)}' fill='${KIND_COLOUR[m.kind.to_u64()]}' fill-opacity='${if m.kind == REST { ".55" } else { ".95" }}' stroke='${if on { "#fff" } else { "#0b1424" }}' stroke-width='${if on { 3i64 } else { 2 }}'/>")
+        h.push("<text x='${px(x)}' y='${px(y - 1.0)}' class='lbl'>${label}</text><text x='${px(x)}' y='${px(y + 9.0)}' class='num'>${i + 1}${if count > 1 { " · ${count}" } else { "" }}</text>")
+        if m.lock {
+            let (lx, ly) = (x + size * 0.72, y - size * 0.72)
+            h.push("<circle cx='${px(lx)}' cy='${px(ly)}' r='7' fill='#0b1424' stroke='#fff' stroke-width='1.2'/><text x='${px(lx)}' y='${px(ly + 3.0)}' class='lock'>L</text>")
+        }
+        h.push("</g>")
+        at += count
+    }
+    if n == 0 { h.push("<text x='180' y='40' class='hint'>Add moves or press Record</text>") }
+    if d.sel >= d.seq.len() {
+        blank_pads(mut h)
+        h.push("<g id='chLive'></g></svg>")
+        return h
+    }
+    // Inside: the selected move, its path and the order of its taps.
+    let m = d.seq[d.sel]
+    let col = KIND_COLOUR[m.kind.to_u64()]
+    h.push("<circle cx='180' cy='180' r='110' fill='#0d1729' stroke='#3a4d6b' stroke-width='2'/>")
+    let path = ""
+    let points: u64 = 0
+    let order: Vec<str> = ["", "", "", "", "", "", ""]
+    let uses: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    for i in 0..m.beats() {
+        let b = m.beat(i)
+        if b.rest { continue }
+        let p = pad_xy(b.a)
+        if b.both() {
+            let q = pad_xy(b.b)
+            h.push("<line class='st' x1='${px(p.0)}' y1='${px(p.1)}' x2='${px(q.0)}' y2='${px(q.1)}' stroke='${col}' stroke-width='4' stroke-opacity='.75'/>")
+            p = mix(p, q, 0.5)
+        }
+        path.push("${px(p.0)},${px(p.1)} ")
+        points += 1
+        for k in 0..7u64 {
+            if k.to_u8() != b.a && k.to_u8() != b.b { continue }
+            uses[k] += 1
+            if uses[k] <= 3 { order[k].push("${if uses[k] > 1 { "," } else { "" }}${i + 1}") } else if uses[k] == 4 { order[k].push("…") }
+        }
+    }
+    h.push("<defs><marker id='chArrow' viewBox='0 0 10 10' refX='7' refY='5' markerWidth='5' markerHeight='5' orient='auto'><path d='M0 0L10 5L0 10z' fill='${col}'/></marker></defs>")
+    if points > 1 { h.push("<polyline class='st' points='${path}' fill='none' stroke='${col}' stroke-width='2' stroke-dasharray='4 4' stroke-opacity='.6' marker-end='url(#chArrow)'/>") }
+    for p in ALL_PADS {
+        let k = p.to_u64()
+        let (x, y) = pad_xy(p)
+        let used = uses[k] > 0
+        h.push("<g data-ch='pad' data-i='${p}' class='chPad'><circle cx='${px(x)}' cy='${px(y)}' r='22' fill='${if used { col } else { "#18243a" }}' fill-opacity='${if used { ".9" } else { "1" }}' stroke='#5a6f90' stroke-width='1.5'/>")
+        if used { h.push("<text x='${px(x)}' y='${px(y + 4.0)}' class='ord'>${order[k]}</text>") }
+        h.push("</g>")
+    }
+    if m.kind == REST { h.push("<text x='180' y='184' class='big st'>rest ${m.n}</text>") }
+    h.push("<g id='chLive'></g></svg>")
+    h
+}
+
+// ---------- The screen ----------
+
+fn pick_list(key: str, title: str, move options: str) -> str { "<label>${title}<select id='ch-${key}' data-cp='${key}'>${options}</select></label>" }
+fn pad_list(key: str, title: str, now: u8, from: [u8]) -> str {
+    let o = ""
+    for p in from { o.push(option("${p}", PAD_NAME[p.to_u64()], p == now)) }
+    pick_list(key, title, move o)
+}
+fn name_list(key: str, title: str, now: i64, names: [str]) -> str {
+    let o = ""
+    for i in 0..names.len() { o.push(option("${i}", names[i], i.to_i64() == now)) }
+    pick_list(key, title, move o)
+}
+fn count_field(title: str, now: i64, lo: i64, hi: i64, step: i64, unit: str) -> str {
+    "<label>${title}<output data-unit='${unit}'>${now}${unit}</output><input id='ch-n' data-cp='n' type='range' min='${lo}' max='${hi}' step='${step}' value='${now}'></label>"
+}
+
+fn Move.fields(m: Move) -> str {
+    match m.kind {
+        0 => pad_list("a", "Position", m.a, ALL_PADS)
+        1 => "${pad_list("a", "First pad", m.a, ALL_PADS)}${pad_list("b", "Second pad", m.b, ALL_PADS)}${count_field("Impact strength", m.n, 40, 160, 10, "%")}"
+        2 => "${pad_list("a", "Start", m.a, RIM)}${pad_list("b", "Destination", m.b, RIM)}${count_field("Throws", m.n, 1, 5, 1, "")}"
+        3 => "${name_list("left", "Starting side", if m.left { 1 } else { 0 }, ["Right", "Left"])}${name_list("x", "Direction", m.x, ["Horizontal", "Diagonal"])}${count_field("Repetitions", m.n, 1, 4, 1, "")}"
+        4 => "${pad_list("a", "Start", m.a, RIM)}${name_list("x", "Direction", m.x, ["Counterclockwise", "Clockwise"])}${count_field("Rim steps", m.n, 2, 12, 1, "")}${name_list("y", "Middle taps", m.y, ["Off", "Between rim steps"])}"
+        5 => "${name_list("x", "Width", m.x, ["Narrow", "Wide"])}${name_list("y", "Height (narrow)", m.y, ["Top", "Bottom"])}${count_field("Repetitions", m.n, 1, 8, 1, "")}"
+        6 => "${pad_list("a", "Destination", m.a, RIM)}${name_list("x", "Starting thumb", m.x, ["Same thumb", "Alternate thumbs"])}${count_field("Repetitions", m.n, 1, 6, 1, "")}"
+        8 => "${pad_list("a", "Start", m.a, RIM)}${name_list("x", "Direction", m.x, ["Counterclockwise", "Clockwise"])}${count_field("Length (rim steps)", m.n, 1, 3, 1, "")}${name_list("left", "Slide time", if m.left { 1 } else { 0 }, ["Two beats", "One beat"])}${name_list("y", "Notes", m.y, ["One thumb", "Both thumbs, mirrored"])}"
+        _ => count_field("Duration (beats)", m.n, 1, 8, 1, "")
+    }
+}
+
+/// How many pads of a move the inner ring can set, and what the next one is called.
+fn Move.pads(m: Move) -> u64 { if m.kind == DOUBLE || m.kind == GRIP { 2 } else if m.kind == TAP || m.kind == CIRCLE || m.kind == SNAP || m.kind == SLIDE { 1 } else { 0 } }
+fn Move.pad_title(m: Move, second: bool) -> str {
+    match m.kind {
+        0 => "position"
+        1 => if second { "second pad" } else { "first pad" }
+        2 => if second { "destination" } else { "start" }
+        4 | 8 => "start"
+        _ => "destination"
+    }
+}
+
+fn Editor.edit_tab(d: Editor, s: Song, warn: [str]) -> str {
+    if d.sel >= d.seq.len() {
+        return "<p class='chEmpty'>Nothing to edit yet. Press <b>Shuffle</b> for a random sequence, use <b>Add</b>, load a pattern from <b>Library</b>, or press <b>● Record</b> and tap along with the song.</p>"
+    }
+    let m = d.seq[d.sel]
+    let h = ""
+    if !warn.is_empty() {
+        h.push("<div class='chWarn'>")
+        for w in warn { h.push("<div>⚠ ${w}</div>") }
+        h.push("<small>Rules from playtests. You can still try it.</small></div>")
+    }
+    let n = m.beats()
+    let title = if d.slow(s, m.beat(0), offset(d.seq, d.sel)) > 0.0 { "Slow tap" } else if m.kind == CIRCLE && m.y != 0 { "Circle + middle" } else { KIND_NAME[m.kind.to_u64()] }
+    h.push("<section class='chCard chEdit' style='--k:${KIND_COLOUR[m.kind.to_u64()]}'><div class='chHead'><b>${d.sel + 1} · ${title}</b><span>${n} beat${if n > 1 { "s" } else { "" }}</span></div>")
+    if m.pads() > 0 { h.push("<small class='chHint'>Tap a circle on the inner ring to set ${m.pad_title(d.field % m.pads() == 1)}.</small>") }
+    h.push("${m.fields()}<div class='chTools'>")
+    let tools: Vec<(str, str, str)> = [("left", "←", "Earlier"), ("right", "→", "Later"), ("dup", "⧉", "Copy"), ("mirror", "⇋", "Mirror"), ("reverse", "↺", "Reverse"), if m.lock { ("lock", "🔓", "Unlock") } else { ("lock", "🔒", "Lock") }, ("remove", "✕", "Remove")]
+    for t in tools { h.push("<button data-ch='${t.0}'><b>${t.1}</b>${t.2}</button>") }
+    let from = d.part is .Some(p) && p.0 == d.sel
+    let to = d.part is .Some(p) && p.1 == d.sel
+    h.push("</div><div class='chLoopRow'><span>Loop part</span><button data-ch='partFrom' class='${if from { "on" } else { "" }}'>⟦ From here</button><button data-ch='partTo' class='${if to { "on" } else { "" }}'>To here ⟧</button></div></section>")
+    h
+}
+
+fn where_text(s: Song, slot: i64) -> str { "Bar ${slot / 8 + 1} · beat ${slot % 8 / 2 + 1} · ${clock(s.time(slot))}" }
+
+fn Editor.patterns_html(d: Editor) -> str {
+    let h = ""
+    for i in 0..d.patterns.len() {
+        let p = d.patterns[i]
+        if p.deleted { continue }
+        let steps = ""
+        for m in p.items {
+            if !steps.is_empty() { steps.push(" → ") }
+            steps.push(KIND_NAME[m.kind.to_u64()])
+            if m.kind == GRIP { steps.push(" ×${m.n}") }
+            if m.kind == CIRCLE && m.y != 0 { steps.push(" + middle") }
+        }
+        if !p.note.is_empty() { steps.push(" · ${esc(p.note)}") }
+        h.push("<div class='chPat'><div><b>${esc(p.name)}</b><small>${steps}</small>")
+        if !p.song.is_empty() { h.push("<i class='chPatSong'>${if song_index(p.song) is .Some(k) { esc(SONGS[k].name) } else if p.song.starts_with("own-") { "Your own song" } else { esc(p.song) }} · ${p.items.len()} moves</i>") }
+        h.push("</div><button data-ch='insert' data-i='${i}'>Insert</button><button data-ch='load' data-i='${i}'>Load</button><button data-ch='delete' data-i='${i}' aria-label='Delete'>✕</button></div>")
+    }
+    if h.is_empty() { "<small>No patterns yet. Build a sequence and save it.</small>" } else { h }
+}
+
+fn plural(n: f64, word: str) -> str { "${num(n)} ${word}${if n == 1.0 { "" } else { "s" }}" }
+
+fn Editor.length_html(d: Editor, s: Song) -> str {
+    let room = s.beats() - d.start / 2
+    let list = ""
+    if d.part.is_some() {
+        let (from, to) = d.range()
+        let n = (to - from).to_f64()
+        list.push(option("0", "Loop · ${plural(n, "beat")} · ${std.text.fmt_f64_fixed(n * s.beat(), 1)}s", true))
+    } else {
+        let shown = LENGTHS.to_vec()
+        if !shown.contains(d.bars) { shown.push(d.bars) }
+        for bars in shown {
+            let beats = bars * 4.0
+            let label = if bars == 0.0 { "Match · " } else if bars == bars.floor() { "${plural(bars, "bar")} · " } else { "Custom · " }
+            let n = if bars == 0.0 { Draft { bars: 0.0, ..d.draft() }.length(s).to_f64() } else { beats }
+            if n > room.to_f64() { label.push("${room} beats left") } else { label.push("${plural(n, "beat")} · ${std.text.fmt_f64_fixed(n * s.beat(), 1)}s") }
+            list.push(option("${bars}", label, bars == d.bars))
+        }
+        list.push(option("custom", "Custom beats…", false))
+    }
+    let fills = ""
+    for f in FILLS { fills.push(option("${f}", if f == 0.0 { "Off" } else { "${plural(f, "beat")} · ${std.text.fmt_f64_fixed(f * s.beat(), 2)}s" }, f == d.fill)) }
+    "<div class='chSettings'><label>Shuffle length<select id='chBars'${if d.part.is_some() { " disabled" } else { "" }}>${list}</select></label><label>Quiet dot fill<select id='chFill'>${fills}</select></label></div>"
+}
+
+pub fn App.editor_html(mut a: App) -> str {
+    let song = a.track()
+    a.ed.start = std.num.clamp(a.ed.start_in(song), 0, song.beats() * 2 - 2)
+    let count = a.ed.seq.len()
+    if a.ed.sel >= count { a.ed.sel = if count > 0 { count - 1 } else { 0 } }
+    if a.ed.part is .Some(p) && (p.1 >= count || p.0 > p.1) { a.ed.part = .None }
+    if a.ed.watch.is_none() && a.ed.long() && (a.ed.sel < a.ed.first_shown() || a.ed.sel >= a.ed.first_shown() + WINDOW_MOVES) { a.ed.page = a.ed.sel / WINDOW_MOVES }
+    a.ed.snap = a.ed.seq.clone()
+    let d = a.ed
+    let warn = warnings(d)
+    let beats = beats_in(d.seq)
+    let (from, to) = d.range()
+    let h = "<div class='chTop'><a href='#' data-ch='back'>← Lab</a><select id='chSong' aria-label='Song'>${a.song_options(true)}</select></div><div id='chStage'>${d.ring_svg(song)}"
+    h.push("<div class='chSum'><span><b>${beats}</b> beats · ${where_text(song, d.start)}${if d.last_seed != 0 { " · seed #${d.last_seed}" } else { "" }}${if d.start / 2 + beats > song.beats() { " · <em>past the end</em>" } else { "" }}</span>")
+    if d.part is .Some(p) { h.push("<button data-ch='partClear' class='chChip'>⟲ ${p.0 + 1}${if p.1 > p.0 { "–${p.1 + 1}" } else { "" }} · ${to - from} beats ✕</button>") }
+    h.push("</div><button class='chSeed' data-ch='seed'>Crossbeat · ${if d.next_seed != 0 { "Next #${d.next_seed}" } else if d.last_seed != 0 { "Last #${d.last_seed} · Set seed" } else { "Set seed" }}</button>")
+    h.push(d.length_html(song))
+    let locked = false
+    for m in d.seq { if m.lock { locked = true } }
+    h.push("<div class='chDice'><button data-ch='shuffle' class='primary'>🎲 Shuffle${if d.part.is_some() { " part" } else if locked { " unlocked" } else { "" }}</button>")
+    if count > 0 { h.push("<button data-ch='reroll'>🎲 Reroll #${d.sel + 1}</button>") }
+    h.push("<button data-ch='whole'>🎵 Whole song</button></div>")
+    let msg = if !d.msg.is_empty() { esc(d.msg) } else if a.last is .Some(l) { "Last run · ${l.catches} catches · ${l.misses} misses" } else { "Clockwise from the top. Tap a move to edit it." }
+    h.push("<p id='chMsg' role='status'>${msg}</p><div class='chTabs'>")
+    let tabs: [str; 4] = [if warn.is_empty() { "Edit" } else { "Edit ⚠" }, "Add", "Song", "Library"]
+    for i in 0..4u64 { h.push("<button data-ch='tab' data-i='${i}' class='${chosen(d.tab.to_u64() == i)}'>${tabs[i]}</button>") }
+    h.push("</div></div><div class='chBody'><div id='plSlot'>${a.card_html()}</div>")
+    match d.tab {
+        1 => {
+            h.push("<p class='chSub'>Adds after ${if count > 0 { "#${d.sel + 1} · ${KIND_NAME[d.seq[d.sel].kind.to_u64()]}" } else { "the start" }}.</p><div class='chAdd'>")
+            for k in 0..KINDS { h.push("<button data-ch='add' data-i='${k}' style='--k:${KIND_COLOUR[k]}'><i></i>${KIND_NAME[k]}</button>") }
+            h.push("</div>")
+        }
+        2 => {
+            h.push("<div class='chMarks'>")
+            for m in song.landmarks() { h.push("<button data-ch='mark' data-i='${m.1}' class='${chosen(d.start == m.1 * 8)}'>${m.0}<small>${clock(song.time(m.1 * 8))}</small></button>") }
+            h.push("</div><div class='row chNudge'><button data-ch='nudge' data-i='-8' aria-label='One bar earlier'>«</button><button data-ch='nudge' data-i='-2' aria-label='One beat earlier'>‹</button><b>${where_text(song, d.start)}</b>")
+            h.push("<button data-ch='nudge' data-i='2' aria-label='One beat later'>›</button><button data-ch='nudge' data-i='8' aria-label='One bar later'>»</button></div><button id='chListen' data-ch='listen' class='wide'>♪ Listen from here</button>")
+        }
+        3 => {
+            h.push("<small id='chSync'>${d.sync}</small><div id='chPats' class='chPats'>${d.patterns_html()}</div><div class='row'><button data-ch='save' class='primary'>Save sequence as pattern</button><button data-ch='clear'>Clear sequence</button></div>")
+            h.push("<div class='plLog'><b>Play log</b><small id='plSync'>${a.log.status()}</small><button data-pl='export'>⇩ Export play log</button></div>")
+        }
+        _ => h.push(d.edit_tab(song, warn))
+    }
+    h.push("</div><div id='dock' class='chDock'><button id='chUndo' data-ch='undo'>↶<small>Undo</small></button><button id='chRec' data-ch='rec' class='rec'>●<small>Record</small></button><button id='chLoopBtn' data-ch='loop'>⟲<small>Loop</small></button><button id='chWatch' data-ch='watch'>▶<small>Watch</small></button>")
+    h.push("<button data-ch='play' class='primary'>Play${if d.part.is_some() { "<small>part</small>" } else { "" }}</button></div>")
+    if d.toast is .Some(t) { h.push("<div class='chToast' role='status'><b>${t.title}</b><span>${t.detail}</span><small>Shuffle ${d.shuffles} · seed #${t.seed}</small></div>") }
+    a.ed.toast = .None
+    a.ed.msg = ""
+    h
+}
+
+/// The buttons that change while something is playing.
+pub fn App.dock(mut a: App) {
+    let mode: u8 = 9
+    if a.ed.watch is .Some(w) { mode = w.mode }
+    a.tell(["html", "chRec", if mode == RECORD { "■<small>Finish</small>" } else { "●<small>Record</small>" }])
+    a.tell(["html", "chWatch", if mode == WATCH { "■<small>Stop</small>" } else { "▶<small>Watch</small>" }])
+    a.tell(["text", "chListen", if mode == LISTEN { "■ Stop" } else { "♪ Listen from here" }])
+    a.tell(["class", "chRec", "on", if mode == RECORD { "1" } else { "" }])
+    a.tell(["class", "chWatch", "on", if mode == WATCH { "1" } else { "" }])
+    a.tell(["class", "chLoopBtn", "on", if a.ed.looping { "1" } else { "" }])
+    a.tell(["class", "chRing", "watching", if mode != 9 { "1" } else { "" }])
+    a.tell(["class", "chRing", "recording", if mode == RECORD { "1" } else { "" }])
+    a.tell(["able", "chUndo", if a.ed.undo.is_empty() { "" } else { "1" }])
+}
+
+fn App.note(mut a: App, text: str) { a.tell(["text", "chMsg", text.clone()]) }
+
+/// Save, remember the step for Undo, and redraw.
+fn App.changed(mut a: App) {
+    a.stop_watch()
+    if a.ed.seq != a.ed.snap {
+        a.ed.undo.push(a.ed.snap.clone())
+        if a.ed.undo.len() > 60 { forget(mut a.ed.undo, 0) }
+    }
+    a.save_editor()
+    a.show(true)
+}
+
+// ---------- Watch, listen and record ----------
+
+fn App.watch_start(mut a: App, mode: u8) {
+    a.stop_watch()
+    let song = a.track()
+    let (from, to) = a.ed.range()
+    if mode == WATCH && to <= from { return }
+    let s = a.ed.start
+    let first = if mode == WATCH { from } else { 0i64 }
+    let t0 = std.num.max(0.0, song.time(s + 2 * first) - 4.0 * song.beat())
+    let end = match mode {
+        0 => song.time(s + 2 * to) + 0.6 * song.beat()
+        1 => song.time(s) + 8.0 * song.beat()
+        _ => std.num.min(song.length, song.time(s) + 64.0 * song.beat())
+    }
+    a.ed.watch = .Some(Watch { mode, from: first, to, t0, end, cells: if mode == WATCH { a.ed.cells() } else { [] } })
+    a.busy = TO_WATCH
+    a.tell(["load", song.file])
+    a.dock()
+    a.note(if mode == RECORD { "Tap the circles in time. Two at once makes a double. Keys: Q E · A S D · Z C. Press ■ to finish." } else { "" })
+}
+
+pub fn App.watch_ready(mut a: App) {
+    let t0: f64 = -1.0
+    if std.mem.take(mut a.ed.watch) is .Some(w) {
+        w.playing = true
+        t0 = w.t0
+        a.ed.watch = .Some(move w)
+    }
+    if t0 >= 0.0 { a.tell(["start", "${t0}"]) }
+}
+
+pub fn App.stop_watch(mut a: App) {
+    let .Some(w) = std.mem.take(mut a.ed.watch) else { return }
+    if a.busy == TO_WATCH { a.busy = IDLE }
+    a.tell(["silence"])
+    a.tell(["html", "chLive", ""])
+    a.tell(["live", "-1"])
+    a.dock()
+    if w.mode == RECORD { a.recorded(w.taps) }
+}
+
+/// Snap each tap to the nearest beat. Empty beats become rests.
+fn App.recorded(mut a: App, taps: [(f64, u8)]) {
+    let song = a.track()
+    let beats: Vec<Vec<u8>> = []
+    for t in taps {
+        let b = ((t.0 - song.lead) / song.beat() - a.ed.start.to_f64() / 2.0).round().to_i64()
+        if b < 0 || b > 4096 { continue }
+        while beats.len() <= b.to_u64() { beats.push([]) }
+        if !beats[b.to_u64()].contains(t.1) { beats[b.to_u64()].push(t.1) }
+    }
+    if beats.is_empty() {
+        a.ed.msg = "No taps landed after the count-in."
+        a.show(true)
+        return
+    }
+    let items: Vec<Move> = []
+    let rest: i64 = 0
+    let moves: u64 = 0
+    for pads in beats {
+        if pads.is_empty() {
+            rest += 1
+            continue
+        }
+        while rest > 0 {
+            items.push(Move { kind: REST, n: std.num.min(8i64, rest) })
+            rest -= 8
+        }
+        rest = 0
+        moves += 1
+        if pads.len() == 1 {
+            items.push(tap(pads[0]))
+            continue
+        }
+        let rim: Vec<u8> = []
+        for p in pads { if p != C { rim.push(p) } }
+        let two = if rim.len() >= 2 { rim } else { pads.clone() }
+        items.push(Move { kind: DOUBLE, a: two[0], b: two[1], n: 100 })
+    }
+    let had = !a.ed.seq.is_empty()
+    a.ed.made = Made { action: "record", hash: hash(moves_text(items, true)) }
+    a.ed.seq = move items
+    a.ed.sel = 0
+    a.ed.part = .None
+    a.ed.tab = TAB_EDIT
+    a.ed.msg = "Recorded ${moves} moves over ${beats.len()} beats.${if had { " Undo brings back your old sequence." } else { "" }}"
+    a.changed()
+}
+
+fn App.record_tap(mut a: App, pad: u8, at: f64) {
+    let now = a.now
+    let .Some(w) = std.mem.take(mut a.ed.watch) else { return }
+    if w.mode == RECORD && w.playing && at >= 0.0 {
+        w.taps.push((at, pad))
+        w.flash.push((pad, now))
+        if w.flash.len() > 12 { forget(mut w.flash, 0) }
+    }
+    a.ed.watch = .Some(move w)
+}
+
+/// Move the picture along with the song.
+pub fn App.watch_frame(mut a: App, heard: f64) {
+    let song = a.track()
+    let s = a.ed.start
+    let done = false
+    let svg = ""
+    let live: i64 = -1
+    if a.ed.watch is .Some(w) {
+        if !w.playing || heard < 0.0 { return }
+        let i = (heard - song.lead) / song.beat() - s.to_f64() / 2.0
+        done = heard >= w.end
+        if i < 0.0 {
+            svg.push("<text x='180' y='196' class='count'>${(0.0 - i).ceil().to_i64()}</text>")
+        } else if w.mode != WATCH {
+            svg.push("<text x='180' y='196' class='count${if w.mode == RECORD { " rec" } else { "" }}'>${(i + 0.08).floor().to_i64() % 4 + 1}</text>")
+        }
+        let last = std.num.min(w.to, w.cells.len().to_i64())
+        for k in std.num.max(w.from, i.floor().to_i64() - 1)..std.num.min(last, i.ceil().to_i64() + 5) {
+            let cell = w.cells[k.to_u64()]
+            let b = cell.beat
+            if b.rest { continue }
+            let d = k.to_f64() - i
+            let col = KIND_COLOUR[a.ed.seq[cell.of].kind.to_u64()]
+            let slow = b.slow && song.energy((s / 2 + k) / 4) == 0 && a.ed.fill > 0.0
+            for one in 0..2u64 {
+                if one == 1 && !b.both() { continue }
+                let (x, y) = pad_xy(if one == 0 { b.a } else { b.b })
+                if slow && d > 0.0 && d <= a.ed.fill {
+                    svg.push("<g class='slowDot'><circle cx='${px(x)}' cy='${px(y)}' r='22' fill='#101829' stroke='${col}' stroke-width='2'/><circle cx='${px(x)}' cy='${px(y)}' r='${px(PADR * (0.04 + 0.96 * (1.0 - d / a.ed.fill)))}' fill='${col}'/></g>")
+                } else if !slow && d > 0.0 && d <= 1.2 {
+                    svg.push("<circle cx='${px(x)}' cy='${px(y)}' r='${px(PADR + d * 28.0)}' fill='none' stroke='${col}' stroke-width='3' stroke-opacity='${std.text.fmt_f64_fixed(std.num.min(1.0, 1.2 - d), 2)}'/>")
+                }
+                if d <= 0.0 && d > -0.35 { svg.push("<circle cx='${px(x)}' cy='${px(y)}' r='${px(PADR + 2.0 - d * 30.0)}' fill='${col}' fill-opacity='${std.text.fmt_f64_fixed(0.9 + d * 2.4, 2)}'/>") }
+            }
+            if d <= 0.0 && d > -0.35 && b.both() {
+                let p = pad_xy(b.a)
+                let q = pad_xy(b.b)
+                svg.push("<line x1='${px(p.0)}' y1='${px(p.1)}' x2='${px(q.0)}' y2='${px(q.1)}' stroke='#fff' stroke-width='5' stroke-opacity='${std.text.fmt_f64_fixed(1.0 + d * 2.8, 2)}'/>")
+            }
+        }
+        if w.mode == RECORD {
+            for f in w.flash {
+                let u = (a.now - f.1) / 260.0
+                if u >= 1.0 { continue }
+                let (x, y) = pad_xy(f.0)
+                svg.push("<circle cx='${px(x)}' cy='${px(y)}' r='${px(PADR + u * 22.0)}' fill='#ff5f6d' fill-opacity='${std.text.fmt_f64_fixed(0.85 * (1.0 - u), 2)}'/>")
+            }
+            svg.push("<text x='180' y='40' class='hint rec'>● ${w.taps.len()} taps · ${if i < 0.0 { "get ready" } else { "bar ${(i / 4.0).floor().to_i64() + 1}" }}</text>")
+        }
+        if i >= 0.0 && i.floor().to_u64() < w.cells.len() { live = w.cells[i.floor().to_u64()].of.to_i64() }
+    } else {
+        return
+    }
+    // Turn the page so the move playing now is on the ring.
+    if live >= 0 && a.ed.long() && a.ed.by_move && live.to_u64() / WINDOW_MOVES != a.ed.first_shown() / WINDOW_MOVES {
+        a.ed.page = live.to_u64() / WINDOW_MOVES
+        a.tell(["outer", "chRing", a.ed.ring_svg(song)])
+        a.dock()
+    }
+    a.tell(["html", "chLive", svg])
+    a.tell(["live", "${live}"])
+    if !done { return }
+    let again: f64 = -1.0
+    if a.ed.looping && a.ed.watch is .Some(w) && w.mode == WATCH { again = w.t0 }
+    if again >= 0.0 { a.tell(["start", "${again}"]) } else { a.stop_watch() }
+}
+
+/// Play the sequence, or the looped part, in the real game.
+pub fn App.play_sequence(mut a: App) {
+    a.stop_watch()
+    let song = a.track()
+    let (from, to) = a.ed.range()
+    if to <= from { return }
+    let first = a.ed.start + 2 * from
+    if first > song.beats() * 2 - 2 { return }
+    a.log_start("", false)
+    a.play(Plan { moves: a.ed.seq.clone(), start: a.ed.start, excerpt: .Some((first, std.num.min(song.beats() * 2 - 2, a.ed.start + 2 * (to - 1)))) })
+}
+
+// ---------- What the buttons do ----------
+
+fn App.roll_now(mut a: App, action: u8) {
+    let song = a.track()
+    let d = a.ed.draft()
+    if action == SHUFFLE && d.part.is_some() && a.ed.range().1 > song.beats() - d.start / 2 {
+        a.note("This loop goes past the end. Clear the loop and shuffle to fit the song.")
+        return
+    }
+    if action == SHUFFLE && d.part.is_none() {
+        for i in 0..d.seq.len() {
+            if d.seq[i].lock && offset(d.seq, i + 1) > d.length(song) {
+                a.note("A locked move is past this length. Choose a longer shuffle or unlock it.")
+                return
+            }
+        }
+    }
+    let seed = if a.ed.next_seed != 0 { a.ed.next_seed } else { 1 + a.stage.dice.below(999999).to_i64() }
+    let blocks: Vec<Vec<Move>> = []
+    for p in a.ed.patterns { if !p.deleted && !p.items.is_empty() { blocks.push(p.items.clone()) } }
+    let .Some(r) = roll(action, seed.to_u32(), song, d, blocks) else {
+        a.note("No safe spacing found. Try another seed or unlock a nearby move.")
+        return
+    }
+    let changed: u64 = if a.ed.seq.len() > r.seq.len() { a.ed.seq.len() - r.seq.len() } else { 0 }
+    for i in 0..r.seq.len() { if i >= a.ed.seq.len() || a.ed.seq[i] != r.seq[i] { changed += 1 } }
+    let beats = beats_in(r.seq)
+    let length = clock(beats.to_f64() * song.beat())
+    let names: [str; 3] = ["whole", "shuffle", "reroll"]
+    a.ed.last_seed = seed
+    a.ed.next_seed = 0
+    a.ed.shuffles += 1
+    a.ed.made = Made { action: names[action.to_u64()].clone(), seed, hash: hash(moves_text(r.seq, true)) }
+    let count = r.count
+    let part = r.part
+    let moves = r.seq.len()
+    a.ed.seq = r.seq.clone()
+    if action == WHOLE {
+        a.ed.set_start(song.id, 0)
+        a.ed.sel = 0
+        a.ed.page = 0
+        a.ed.part = .None
+        a.ed.by_move = false
+        a.ed.msg = "Whole song · ${moves} moves over ${beats} beats (${length}). Tap a section on the ring to loop it."
+        a.ed.toast = .Some(Toast { title: "🎵 New whole song", detail: "${moves} moves · ${length} · ${changed} changed", seed })
+    } else if action == SHUFFLE {
+        a.ed.part = part
+        a.ed.sel = if part is .Some(p) { p.0 } else { std.num.min(a.ed.sel, moves - 1) }
+        let (from, to) = a.ed.range()
+        a.ed.msg = "${if part.is_some() { "Shuffled this part · " } else { "Shuffled " }}${count} moves. Watch or Play to try it."
+        a.ed.toast = .Some(Toast { title: if part.is_some() { "🎲 Part shuffled" } else { "🎲 Shuffled" }, detail: "${to - from} beats · ${count} moves generated", seed })
+    } else {
+        a.ed.msg = "Rerolled move #${a.ed.sel + 1}."
+        a.ed.toast = .Some(Toast { title: "🎲 Rerolled #${a.ed.sel + 1}", detail: if changed > 0 { KIND_NAME[a.ed.seq[a.ed.sel].kind.to_u64()].clone() } else { "Same move came up · try again" }, seed })
+    }
+    a.changed()
+}
+
+fn App.insert_moves(mut a: App, at: u64, items: [Move]) {
+    let next = a.ed.seq.slice(0, at)
+    for m in items { next.push(m) }
+    for i in at..a.ed.seq.len() { next.push(a.ed.seq[i]) }
+    a.ed.seq = move next
+}
+
+pub fn App.edit(mut a: App, e: Event2) {
+    let song = a.track()
+    let mode: u8 = 9
+    if a.ed.watch is .Some(w) { mode = w.mode }
+    if e.kind == "down" {
+        if mode == RECORD && e.i >= 0 && e.i < 7 { a.record_tap(e.i.to_u8(), e.at) }
+        return
+    }
+    if e.kind == "key" {
+        if a.page != EDITOR { return }
+        if e.id == "Space" { if mode != 9 { a.stop_watch() } else { a.watch_start(WATCH) } }
+        let keys: [str; 7] = ["KeyD", "KeyC", "KeyZ", "KeyA", "KeyQ", "KeyE", "KeyS"]
+        for i in 0..7u64 { if keys[i] == e.id && mode == RECORD { a.record_tap(i.to_u8(), e.at) } }
+        return
+    }
+    if e.kind == "change" {
+        a.setting(e)
+        return
+    }
+    if mode == RECORD && e.act != "rec" { return }
+    let count = a.ed.seq.len()
+    let i = std.num.max(0i64, e.i).to_u64()
+    let sel = a.ed.sel
+    match e.act {
+        "back" => {
+            a.stop_watch()
+            a.page = LAB
+            a.last = .None
+            a.show(false)
+            return
+        }
+        "watch" => {
+            if mode == WATCH { a.stop_watch() } else { a.watch_start(WATCH) }
+            return
+        }
+        "listen" => {
+            if mode == LISTEN { a.stop_watch() } else { a.watch_start(LISTEN) }
+            return
+        }
+        "rec" => {
+            if mode == RECORD { a.stop_watch() } else { a.watch_start(RECORD) }
+            return
+        }
+        "loop" => {
+            a.ed.looping = !a.ed.looping
+            a.save_editor()
+            a.dock()
+            return
+        }
+        "play" => {
+            a.play_sequence()
+            return
+        }
+        "tab" => {
+            a.ed.tab = std.num.min(i, 3u64).to_u8()
+            a.show(true)
+            return
+        }
+        "undo" => {
+            if a.ed.undo.is_empty() { return }
+            a.stop_watch()
+            a.ed.seq = a.ed.undo.pop() ?? []
+            a.save_editor()
+            a.show(true)
+            return
+        }
+        "view" => {
+            a.ed.by_move = !a.ed.by_move
+            a.show(true)
+            return
+        }
+        "page" => {
+            let pages = (count - 1) / WINDOW_MOVES + 1
+            a.ed.page = (a.ed.page + if e.i < 0 { pages - 1 } else { 1 }) % pages
+            a.ed.sel = a.ed.page * WINDOW_MOVES
+            a.ed.field = 0
+            a.show(true)
+            return
+        }
+        "pick" => {
+            a.ed.sel = i
+            a.ed.field = 0
+            a.ed.tab = TAB_EDIT
+        }
+        "section" => {
+            let j = std.num.max(0i64, e.j).to_u64()
+            let same = a.ed.part is .Some(p) && p.0 == i && p.1 == j
+            a.ed.part = if same { Option<(u64, u64)>.None } else { Option.Some((i, j)) }
+            a.ed.sel = i
+            a.ed.field = 0
+            if !same { a.ed.msg = "Looping this section · press Watch or Play. Tap it again to clear." }
+        }
+        "mark" => a.ed.set_start(song.id, e.i * 8)
+        "nudge" => a.ed.set_start(song.id, std.num.clamp(a.ed.start + e.i, 0, song.beats() * 2 - 2))
+        "partClear" => a.ed.part = .None
+        "add" => {
+            a.insert_moves(if count > 0 { sel + 1 } else { 0 }, [Move.fresh(std.num.min(i, 7u64).to_u8())])
+            a.ed.sel = if count > 0 { sel + 1 } else { 0 }
+            a.ed.field = 0
+        }
+        "insert" => {
+            if i >= a.ed.patterns.len() || a.ed.patterns[i].items.is_empty() { return }
+            let items = a.ed.patterns[i].items.clone()
+            let at = if count > 0 { sel + 1 } else { 0 }
+            a.insert_moves(at, items)
+            a.ed.sel = at
+            a.ed.part = .Some((at, at + items.len() - 1))
+            a.ed.msg = "Inserted ${a.ed.patterns[i].name} · its part is marked for looping."
+        }
+        "load" => {
+            if i >= a.ed.patterns.len() { return }
+            a.ed.asked = i.to_i64()
+            if count > 0 {
+                a.tell(["ask", "confirm", "Replace your sequence with ${a.ed.patterns[i].name}? Undo can bring it back.", "", "load"])
+                return
+            }
+            a.load_pattern(i)
+        }
+        "delete" => {
+            if i >= a.ed.patterns.len() { return }
+            a.ed.asked = i.to_i64()
+            a.tell(["ask", "confirm", "Delete the pattern ${a.ed.patterns[i].name}?", "", "delete"])
+            return
+        }
+        "save" => {
+            if count == 0 { return }
+            let shown: u64 = 1
+            for p in a.ed.patterns { if !p.deleted { shown += 1 } }
+            a.tell(["ask", "prompt", if a.ed.part.is_some() { "Name the looped part" } else { "Name this pattern" }, "My pattern ${shown}", "save"])
+            return
+        }
+        "clear" => {
+            if count > 0 { a.tell(["ask", "confirm", "Clear the whole sequence? Undo can bring it back.", "", "clear"]) }
+            return
+        }
+        "seed" => {
+            let old = if a.ed.next_seed != 0 { a.ed.next_seed } else { a.ed.last_seed }
+            a.tell(["ask", "prompt", "Seed for the next shuffle or reroll (1–999999). Leave blank for random.", if old != 0 { "${old}" } else { "" }, "seed"])
+            return
+        }
+        "whole" => {
+            let locked = false
+            for m in a.ed.seq { if m.lock { locked = true } }
+            if count > 12 || locked {
+                a.tell(["ask", "confirm", "Replace the entire sequence, including locked moves? Undo can bring it back.", "", "whole"])
+                return
+            }
+            a.roll_now(WHOLE)
+            return
+        }
+        "shuffle" => {
+            a.roll_now(SHUFFLE)
+            return
+        }
+        "reroll" => {
+            if count == 0 || a.ed.seq[sel].lock { a.note("Unlock this move to reroll it.") } else { a.roll_now(REROLL) }
+            return
+        }
+        _ => if count == 0 || !a.edit_move(e.act, i, sel) { return }
+    }
+    a.changed()
+}
+
+/// Buttons that act on the selected move. False when nothing changed.
+fn App.edit_move(mut a: App, act: str, i: u64, sel: u64) -> bool {
+    let m = a.ed.seq[sel]
+    let last = a.ed.seq.len() - 1
+    match act {
+        "lock" => {
+            a.ed.seq[sel].lock = !m.lock
+            if !m.lock { a.ed.msg = "Locked #${sel + 1}. Shuffle keeps it." }
+        }
+        "pad" => {
+            if m.pads() == 0 || i > 6 { return false }
+            if i == 6 && m.kind != TAP && m.kind != DOUBLE {
+                a.note("That needs a circle on the rim.")
+                return false
+            }
+            if a.ed.field % m.pads() == 1 { a.ed.seq[sel].b = i.to_u8() } else { a.ed.seq[sel].a = i.to_u8() }
+            a.ed.field += 1
+        }
+        "partFrom" => a.ed.part = .Some((sel, if a.ed.part is .Some(p) && p.1 >= sel { p.1 } else { sel }))
+        "partTo" => a.ed.part = .Some((if a.ed.part is .Some(p) && p.0 <= sel { p.0 } else { sel }, sel))
+        "left" => if sel > 0 {
+            a.ed.seq.swap(sel, sel - 1)
+            a.ed.sel = sel - 1
+        }
+        "right" => if sel < last {
+            a.ed.seq.swap(sel, sel + 1)
+            a.ed.sel = sel + 1
+        }
+        "dup" => {
+            a.insert_moves(sel + 1, [m])
+            a.ed.sel = sel + 1
+        }
+        "remove" => {
+            forget(mut a.ed.seq, sel)
+            if sel == last && sel > 0 { a.ed.sel = sel - 1 }
+            if a.ed.part is .Some(p) && p.1 >= a.ed.sel { a.ed.part = .None }
+        }
+        "mirror" => a.ed.seq[sel] = m.mirrored()
+        "reverse" => a.ed.seq[sel] = m.reversed()
+        _ => return false
+    }
+    true
+}
+
+fn App.load_pattern(mut a: App, i: u64) {
+    let p = a.ed.patterns[i]
+    let name = p.name.clone()
+    let items = p.items.clone()
+    let start = p.start
+    let made = a.find_song(p.song)
+    a.stop_watch()
+    if made is .Some(k) {
+        a.song = k
+        a.last = .None
+        if start >= 0 { a.ed.set_start(a.track_at(k).id, start) }
+        a.save_lab()
+    }
+    a.ed.made = Made { action: "load", name: name.clone(), hash: hash(moves_text(items, true)) }
+    a.ed.seq = move items
+    a.ed.sel = 0
+    a.ed.page = 0
+    a.ed.part = .None
+    a.ed.msg = "Loaded ${name}${if made is .Some(k) { " · ${a.track_at(k).name} from ${clock(a.track_at(k).time(std.num.max(0i64, start)))}" } else { "" }}."
+}
+
+/// Answers to the editor's own questions.
+pub fn App.edit_answer(mut a: App, e: Event2) {
+    let song = a.track()
+    let i = a.ed.asked.to_u64()
+    match e.id {
+        "load" => a.load_pattern(i)
+        "whole" => {
+            a.roll_now(WHOLE)
+            return
+        }
+        "clear" => {
+            a.ed.seq = []
+            a.ed.sel = 0
+            a.ed.part = .None
+        }
+        "delete" => {
+            a.ed.patterns[i] = Pattern { name: a.ed.patterns[i].name.clone(), updated: a.epoch, deleted: true }
+            a.sync_library()
+        }
+        "seed" => {
+            let text = e.value.trim()
+            let n = whole(text, -1)
+            if !text.is_empty() && (n < 1 || n > 999999) {
+                a.note("Choose a number from 1 to 999999.")
+                return
+            }
+            a.ed.next_seed = if text.is_empty() { 0 } else { n }
+            a.show(true)
+            return
+        }
+        "beats" => {
+            let n = whole(e.value.trim(), -1)
+            if n < 1 || n > 4096 {
+                a.note("Choose a whole number from 1 to 4096.")
+                return
+            }
+            a.ed.bars = n.to_f64() / 4.0
+            a.ed.msg = "Shuffle will fill ${a.ed.draft().length(song)} beats from here."
+        }
+        "save" => {
+            let name = clip(e.value.trim(), 40)
+            if name.is_empty() { return }
+            for p in a.ed.patterns {
+                if p.name == name && !p.deleted {
+                    a.tell(["ask", "confirm", "Replace the existing pattern ${name}?", "", "replace"])
+                    a.ed.made_name = name.clone()
+                    return
+                }
+            }
+            a.save_pattern(name)
+        }
+        "replace" => a.save_pattern(a.ed.made_name.clone())
+        _ => return
+    }
+    a.changed()
+}
+
+fn App.save_pattern(mut a: App, name: str) {
+    let items = a.ed.seq.clone()
+    let start = a.ed.start
+    if a.ed.part is .Some(p) {
+        items = a.ed.seq.slice(p.0, p.1 + 1)
+        start += offset(a.ed.seq, p.0) * 2
+    }
+    let next = Pattern { name: name.clone(), items: move items, song: a.track().id.clone(), start, updated: a.epoch }
+    a.ed.msg = "Saved ${name}."
+    let at: Option<u64> = .None
+    for i in 0..a.ed.patterns.len() { if a.ed.patterns[i].name == name { at = .Some(i) } }
+    if at is .Some(i) { a.ed.patterns[i] = move next } else { a.ed.patterns.push(move next) }
+    a.sync_library()
+}
+
+/// The menus above the tabs: song, shuffle length and quiet fill.
+fn App.setting(mut a: App, e: Event2) {
+    let song = a.track()
+    match e.id {
+        "chSong" => {
+            a.stop_watch()
+            a.song = a.pick_song(whole(e.value, 0))
+            a.ed.part = .None
+            a.last = .None
+            a.save_lab()
+        }
+        "chBars" => {
+            if e.value == "custom" {
+                a.tell(["ask", "prompt", "How many beats? Four beats make one bar. ${song.beats() - a.ed.start / 2} beats left.", "${a.ed.draft().length(song)}", "beats"])
+                a.show(true)
+                return
+            }
+            a.ed.bars = std.num.parse_f64(e.value) ?? 0.0
+            a.ed.msg = "Shuffle will fill ${a.ed.draft().length(song)} beats from here."
+        }
+        "chFill" => {
+            a.ed.fill = std.num.parse_f64(e.value) ?? 2.0
+            a.ed.msg = "Quiet dots · ${if a.ed.fill > 0.0 { "tap when full. Shuffle to adjust the gaps." } else { "off for the next shuffle." }}"
+        }
+        _ => return
+    }
+    a.changed()
+}
+
+/// A field of the selected move changed.
+pub fn App.edit_field(mut a: App, e: Event2) {
+    let i = a.ed.sel
+    if i >= a.ed.seq.len() { return }
+    let v = whole(e.value, 0)
+    let kind = a.ed.seq[i].kind
+    match e.act {
+        "a" => a.ed.seq[i].a = std.num.clamp(v, 0, 6).to_u8()
+        "b" => a.ed.seq[i].b = std.num.clamp(v, 0, 6).to_u8()
+        "x" => a.ed.seq[i].x = std.num.clamp(v, 0, 1)
+        "y" => a.ed.seq[i].y = std.num.clamp(v, 0, 1)
+        "left" => a.ed.seq[i].left = v == 1
+        "n" => {
+            a.ed.seq[i].n = std.num.clamp(v, if kind == DOUBLE { 40 } else { 1 }, if kind == DOUBLE { 160 } else if kind == SLIDE { 3 } else { 12 })
+            // While the slider moves, only save. Redrawing would drop the finger.
+            if e.kind == "input" {
+                a.save_editor()
+                return
+            }
+        }
+        _ => return
+    }
+    a.changed()
+}
+
+// ---------- Library sync ----------
+
+pub fn App.sync_library(mut a: App) {
+    if a.ed.waiting {
+        a.ed.again = true
+        return
+    }
+    a.ed.waiting = true
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"patterns\":")
+    write_patterns(mut o, a.ed.patterns)
+    o.push_str("}")
+    a.tell(["post", "_choreo", text_of(o), "library"])
+}
+
+pub fn App.reply(mut a: App, tag: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let status = c.i64_or("status", 0)?
+    let ok = status >= 200 && status < 300
+    let body = c.str_or("body", "")?
+    if tag == "log" {
+        a.log_reply(status, body)?
+        return
+    }
+    let got = try {
+        if ok && std.json.Cursor.new(body).opt_field("patterns")? is .Some(list) {
+            a.ed.merge(list)?
+            true
+        } else { false }
+    } catch { std.json.Bad { .. } => false }
+    if tag == "seed" {
+        a.sync_library()
+        return
+    }
+    a.ed.waiting = false
+    a.ed.sync = if got { if a.secure { "Library synced · all signed-in devices" } else { "Library synced · Mac and phone" } } else if status == 403 { if a.secure { "Sign in again to sync the library" } else { "Pair this phone on the playtime dashboard to sync" } } else { "Library on this device only" }
+    if got { a.save_editor() }
+    if a.ed.again {
+        a.ed.again = false
+        a.sync_library()
+    }
+    if a.run.is_some() || a.busy != IDLE { return }
+    if a.page == MENU { a.show(true) }
+    if a.page == EDITOR && a.ed.tab == TAB_LIBRARY {
+        a.tell(["text", "chSync", a.ed.sync.clone()])
+        a.tell(["html", "chPats", a.ed.patterns_html()])
+    }
+}

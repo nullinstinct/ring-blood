@@ -1,0 +1,627 @@
+/// One run of the game: when circles appear, what a tap earns, the pink throw and gold catch, and how hits move the ring.
+/// Times are milliseconds unless a name says otherwise. Song positions are seconds.
+namespace ring
+
+pub const FAR: f64 = 1.0e12
+/// Perfect window either side of the beat: Easy, Medium, Hard.
+pub const SNAP_MS: [f64; 3] = [140.0, 120.0, 100.0]
+pub const EARLY_GRACE: f64 = 110.0 // how much earlier than the window a tap still counts as okay
+const LEAD: f64 = 1250.0
+const LATE: f64 = 230.0
+const HIT_REACH: f64 = 0.598 // tap reach, in ring radiuses
+pub const DOT: f64 = 0.299 // dot radius, in ring radiuses
+const GRIP_REACH: f64 = 0.45
+const FORGIVE: u64 = 8 // misses in the last 30 seconds that never break a streak
+const SAFE_ACCURACY: f64 = 50.0
+
+
+@derive(Copy)
+pub struct Dot {
+    pad: u8, slot: i64, kind: u8, group: i64, paired: bool
+    age: f64 = 0.0, ap: f64, from: f64, life: f64, line: f64 = 0.0, fill: f64 = 0.0
+    early: f64 = 0.0, caught: bool = false
+    turn: f64 = -1.0, seen: f64 = 0.0, shown: f64 = 0.0, radius: f64 = 0.0
+}
+pub fn Dot.due(d: Dot) -> f64 { d.ap - d.age }
+
+/// The ball in the air, or the gold spark that previews the next beat.
+@derive(Copy)
+pub struct Flight { from: (f64, f64), to: u64, start: f64 }
+@derive(Copy)
+pub struct Held { id: i64, pad: u8, event: u64, start: (f64, f64), point: (f64, f64) }
+@derive(Copy)
+pub struct Recent { at: f64, ok: bool }
+pub struct Group { slot: i64, errors: Vec<i64> = [] }
+
+@derive(Copy)
+pub struct Wave { x: f64, y: f64, at: f64, k: f64 }
+@derive(Copy)
+pub struct Mark { pad: u8, hit: bool, snap: bool, at: f64, radius: f64 }
+@derive(Copy)
+pub struct Light { group: i64, pad: u8, p: (f64, f64), from: (f64, f64), at: f64, hop: f64, end: f64, wait: f64, turn: f64, a0: f64, radius: f64 }
+/// The ring on screen. It outlives a run so motion settles instead of stopping dead.
+pub struct Stage {
+    w: f64 = 402.0, h: f64 = 874.0, x: f64 = 201.0, y: f64 = 452.0, r: f64 = 150.0, calm: bool = false
+    // Spring: offset in ring radiuses, speed, size, size speed.
+    kx: f64 = 0.0, ky: f64 = 0.0, vx: f64 = 0.0, vy: f64 = 0.0, size: f64 = 1.0, vs: f64 = 0.0, roll: f64 = 0.0
+    look: u64 = FIRST_LOOK, stiff: f64 = 1.0, damp: f64 = 1.0
+    waves: Vec<Wave> = [], marks: Vec<Mark> = [], pops: Vec<Mark> = [], lights: Vec<Light> = [], swarm: Swarm = Swarm {}
+    hit_at: f64 = -1.0e9, shake_at: f64 = -1.0e9, shake: f64 = 0.0
+    zone_at: f64 = -1.0e9, zone_up: bool = false
+    flash_at: f64 = -1.0e9, flash_power: f64 = 0.0, flash_ms: f64 = 170.0
+    // Eased values the drawing keeps between frames.
+    pal: [f64; 27]
+    grow: f64 = 0.0, show: f64 = 0.62, zone: f64 = 0.0, aura: f64 = 0.0
+    bars: [f64; 64]
+    seen: f64 = 0.0, dice: Dice = Dice { state: 1 }
+}
+
+fn zeros() -> [f64; 64] { [0.0; 64] }
+
+/// Remove item `i`, which the caller knows is there.
+pub fn forget<T>(mut v: Vec<T>, i: u64) {
+    let _ = try { let _ = v.remove(i)?; true } catch { std.NotFound { .. } => false }
+}
+pub fn Stage.fresh(seed: u32) -> Stage {
+    let s = Stage { pal: PALETTE[0], bars: zeros(), dice: Dice { state: seed } }
+    let dice = Dice { state: seed + 1 }
+    s.swarm.fill(mut dice)
+    s
+}
+
+pub fn Stage.at(s: Stage, angle: f64, r: f64) -> (f64, f64) { (s.x + r * s.r * std.f64.cos(angle), s.y + r * s.r * std.f64.sin(angle)) }
+pub fn Stage.pos(s: Stage, pad: u8) -> (f64, f64) { if pad >= 6 { (s.x, s.y) } else { s.at(pad.to_f64() * std.f64.PI / 3.0, 1.0) } }
+pub fn gap(a: (f64, f64), b: (f64, f64)) -> f64 { std.f64.hypot(a.0 - b.0, a.1 - b.1) }
+pub fn mix(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) { (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t) }
+pub fn unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+
+/// Fit the ring between the score panel and the bottom bar.
+pub fn Stage.fit(mut s: Stage, w: f64, h: f64, top: f64, bottom: f64) {
+    s.w = w
+    s.h = h
+    s.x = w / 2.0
+    s.y = (top + bottom) / 2.0 - if h > w { std.num.min(24.0, h * 0.03) } else { 0.0 }
+    let fit = std.num.min((w - 6.0) / 2.6, (bottom - top - 4.0) / 2.88)
+    s.r = std.num.clamp(fit, 50.0, 190.0)
+}
+
+pub fn Stage.wave(mut s: Stage, now: f64, p: (f64, f64), k: f64) {
+    if s.waves.len() >= 8 { forget(mut s.waves, 0) }
+    s.waves.push(Wave { x: p.0, y: p.1, at: now, k })
+    let far = std.f64.hypot(p.0 - s.x, p.1 - s.y)
+    s.swarm.blast(std.f64.atan2(p.1 - s.y, p.0 - s.x).to_f32(), (k * if s.calm { 0.25 } else { 0.8 }).to_f32(), far < s.r * 0.3)
+}
+
+/// Advance the springs in 4 ms steps, so a slow frame moves the ring as far as several fast ones.
+pub fn Stage.spring(mut s: Stage, dt: f64, power: f64) {
+    let k = 520.0 * s.stiff
+    let q = 17.0 * s.damp
+    let left = std.num.min(0.05, dt / 1000.0)
+    while left > 0.0 {
+        let h = std.num.min(0.004, left)
+        s.vx += (0.0 - k * s.kx - q * s.vx) * h
+        s.kx += s.vx * h
+        s.vy += (0.0 - k * s.ky - q * s.vy) * h
+        s.ky += s.vy * h
+        s.vs += (0.0 - k * 1.2 * (s.size - 1.0) - q * s.vs) * h
+        s.size += s.vs * h
+        left -= 0.004
+    }
+    let far = std.f64.hypot(s.kx, s.ky)
+    let cap = 0.14 + 0.09 * power
+    if far > cap {
+        s.kx *= cap / far
+        s.ky *= cap / far
+    }
+    s.size = std.num.clamp(s.size, 0.82, 1.45)
+    s.roll *= std.f64.exp(0.0 - dt / 900.0)
+}
+
+pub const PLAYING: u8 = 0
+pub const STOPPED: u8 = 1
+pub const EXCERPT: u8 = 2
+pub const COMPLETE: u8 = 3
+pub const INTERRUPTED: u8 = 4
+pub const HIDDEN: u8 = 5
+pub const REASON: [str; 6] = ["", "stopped", "excerpt", "complete", "interrupted", "hidden"]
+
+pub struct Run {
+    song: Song, tune: [i64; 26], chart: Vec<Event>
+    window: f64 = 120.0
+    last_slot: i64 // the last slot that may appear
+    until: f64 = FAR // song second an excerpt ends on
+    offset: f64 = 0.0
+    now: f64 = 0.0, clk: f64 = 0.0, track: f64 = 0.0, next: i64 = 0, last_due: f64 = -1.0e12, group: i64 = 0
+    dots: Vec<Dot> = []
+    chain: i64 = 0, score: i64 = 0, hits: i64 = 0, misses: i64 = 0, streak: i64 = 0, best: i64 = 0
+    perfects: i64 = 0, okays: i64 = 0, best_chain: i64 = 0, presses: i64 = 0
+    throws: i64 = 0, catches: i64 = 0, finishes: i64 = 0
+    played: f64 = 0.0, recent: Vec<Recent> = [], slipped: i64 = 0
+    heat: f64 = 0.0, tier: u8 = 0, top: f64 = 0.0, last_hit: f64 = -1.0, taps: i64 = 0
+    held: Option<Held> = .None, flight: Option<Flight> = .None, guide: Option<Flight> = .None
+    slides: Vec<Sliding> = [], slid: Vec<i64> = [], holding: Option<Holding> = .None, lets: Vec<LetGo> = [], down: i64 = -1, word: Word = Word {}
+    groups: Vec<Group> = [], punch: f64 = 1.0, slam: i64 = 0
+    pending: f64 = -1.0 // song second the current touch really happened
+    banner: str = "", banner_big: bool = false, medal: f64 = 0.0, bump: u8 = 0
+    ended: u8 = PLAYING
+}
+
+pub fn Run.beat(r: Run) -> f64 { r.song.beat() }
+pub fn Run.time(r: Run, event: u64) -> f64 { r.song.time(event.to_i64() * 2) }
+pub fn Run.power(r: Run) -> f64 { 1.0 - std.f64.exp(0.0 - r.streak.to_f64() / 45.0) }
+fn Run.lit(r: Run, slot: i64) -> bool {
+    slot >= 0 && slot % 2 == 0 && slot <= r.last_slot && slot / 2 < r.chart.len().to_i64() && !r.chart[(slot / 2).to_u64()].rest
+}
+
+/// Start a run. `excerpt` is the first and last slot to play, with four beats of lead-in.
+pub fn Run.begin(song: Song, tune: [i64; 26], move chart: Vec<Event>, level: u64, now: f64, excerpt: Option<(i64, i64)>, from: i64) -> Run {
+    let last = song.beats() * 2
+    let r = Run { song: song.clone(), tune, chart: move chart, window: SNAP_MS[level], last_slot: last, now, track: now + 300.0 }
+    let first = from
+    if excerpt is .Some(e) {
+        first = e.0
+        r.last_slot = e.1
+        r.until = song.time(e.1) + song.beat() * 0.8
+        if e.1 / 2 < r.chart.len().to_i64() { r.until += r.chart[(e.1 / 2).to_u64()].hold.to_f64() * song.beat() }
+    }
+    if first > 0 || excerpt.is_some() {
+        r.offset = std.num.max(0.0, song.lead + (first.to_f64() / 2.0 - 4.0) * song.beat())
+        r.next = first
+    }
+    r.clk = r.offset
+    r
+}
+
+/// Put the next circles on screen once they are close enough to show.
+fn Run.spawn(mut r: Run) {
+    while r.next <= r.last_slot && (!r.lit(r.next) || r.song.time(r.next) - r.clk < 0.3) { r.next += 1 }
+    if r.next > r.last_slot { return }
+    let e = r.chart[(r.next / 2).to_u64()]
+    let ap = (r.song.time(r.next) - r.clk) * 1000.0
+    if ap > std.num.max(LEAD, e.fill) { return }
+    let target = r.now + ap
+    let gap = target - r.last_due
+    let usual = r.beat() * 1000.0
+    let slow = gap < 1.0e6 && gap > usual * 1.15
+    let from = std.num.max(0.0, r.last_due - r.now)
+    if slow { from = std.num.max(from, ap - usual) }
+    r.last_due = target
+    r.group += 1
+    let d = Dot { pad: e.a, slot: r.next, kind: e.kind, group: r.group, paired: e.both(), ap, from, life: ap + LATE, line: if slow { usual * 0.74 } else { 0.0 }, fill: e.fill }
+    r.dots.push(d)
+    if e.both() { r.dots.push(Dot { pad: e.b, ..d }) }
+    r.groups.push(Group { slot: r.next })
+    r.next += 1
+}
+
+/// Accuracy over the last 30 seconds of play: how many taps, and how many of them missed.
+pub fn Run.accuracy(mut r: Run) -> (u64, u64) {
+    let from = r.played - 30000.0
+    let old: u64 = 0
+    while old < r.recent.len() && r.recent[old].at < from { old += 1 }
+    if old > 0 { r.recent = r.recent.slice(old, r.recent.len()) }
+    let miss: u64 = 0
+    for x in r.recent { if !x.ok { miss += 1 } }
+    (r.recent.len(), miss)
+}
+
+const TIER_UP: [f64; 3] = [0.4, 0.7, 0.93]
+const TIER_DOWN: [f64; 3] = [0.32, 0.55, 0.86]
+const TIER_STREAK: [i64; 3] = [5, 12, 25]
+
+fn Run.retier(mut r: Run, mut s: Stage) {
+    let z = r.tier
+    let i = z.to_u64()
+    if z < 3 && r.heat >= TIER_UP[i] && r.streak >= TIER_STREAK[i] {
+        r.tier = z + 1
+    } else if z > 0 && r.heat < TIER_DOWN[i - 1] {
+        r.tier = z - 1
+    }
+    if r.tier != z {
+        s.zone_at = r.now
+        s.zone_up = r.tier > z
+    }
+}
+
+/// A miss halves the streak, or ends it when recent accuracy is poor. The song is never touched.
+/// A missed double costs one miss, not two.
+fn Run.slip(mut r: Run, mut s: Stage, group: i64) {
+    if r.slipped == group { return }
+    r.slipped = group
+    r.chain = 0
+    r.misses += 1
+    r.recent.push(Recent { at: r.played, ok: false })
+    let (n, miss) = r.accuracy()
+    let was = r.streak
+    let safe = miss <= FORGIVE || (n - miss).to_f64() / n.to_f64() * 100.0 >= SAFE_ACCURACY
+    r.streak = if safe { was / 2 } else { 0 }
+    if !safe { r.recent.clear() }
+    r.medal = 0.0
+    r.heat = std.num.max(0.0, r.heat - 0.06)
+    r.retier(mut s)
+    s.shake_at = r.now
+    s.shake = if safe { std.num.min(1.0, 0.45 + (was - r.streak).to_f64() / 45.0) } else { 1.0 }
+}
+
+fn Run.drop_dot(mut r: Run, mut s: Stage, i: u64) {
+    let d = r.dots[i]
+    forget(mut r.dots, i)
+    s.marks.push(Mark { pad: d.pad, hit: false, snap: false, at: r.now, radius: d.radius })
+    r.slip(mut s, d.group)
+}
+
+fn Run.group_open(r: Run, group: i64) -> bool {
+    for d in r.dots { if d.group == group { return true } }
+    false
+}
+
+/// Shove the ring away from the hit. A finished heavy double or gold catch punches it inward instead.
+fn Run.impact(mut r: Run, mut s: Stage, d: Dot) {
+    let p = s.pos(d.pad)
+    let middle = d.pad == C
+    let pw = r.power()
+    let k = r.punch * (0.7 + 1.1 * pw)
+    s.roll = std.num.min(1.0, s.roll + 0.17)
+    let finish = d.paired && !r.group_open(d.group)
+    let f = k * (1.0 + s.roll * 0.9) * if s.calm { 1.0 } else if middle { 1.38 } else if d.paired { 0.88 } else { 1.18 }
+    let (vx, vy) = (s.vx, s.vy)
+    if !s.calm {
+        s.vs -= std.num.min(1.65, k * if finish { 1.25 } else if middle { 0.85 } else { 0.55 })
+        if middle {
+            s.vs -= 1.2 * f
+        } else {
+            let a = d.pad.to_f64() * std.f64.PI / 3.0
+            s.vx += std.f64.cos(a) * 1.9 * f
+            s.vy += std.f64.sin(a) * 1.9 * f
+        }
+    }
+    s.wave(r.now, p, f * if s.calm { 0.75 } else if finish { 1.2 } else { 0.95 })
+    let strength = if d.paired { r.tune[SLAM] } else { r.tune[CATCH_POWER] }
+    if !s.calm && (d.paired || d.caught) && strength != 0 {
+        if r.group_open(d.group) {
+            r.slam = d.group
+            return
+        }
+        if d.paired && r.slam != d.group { return }
+        r.slam = 0
+        let hard = r.punch / 1.6 * strength.to_f64() / 100.0
+        s.vx = 0.0
+        s.vy = 0.0
+        s.vs = -7.0 * hard * (0.7 + 1.1 * pw)
+        s.flash_at = r.now
+        s.flash_power = std.num.min(1.0, hard)
+        s.flash_ms = r.tune[FLASH].to_f64()
+        return
+    }
+    if d.paired { return }
+    let boost = 1.4 * r.tune[SINGLE].to_f64() / 100.0
+    s.vx = vx + (s.vx - vx) * boost
+    s.vy = vy + (s.vy - vy) * boost
+}
+
+const PUNCH_ENERGY: [f64; 3] = [0.6, 0.8, 1.0]
+const PUNCH_DOUBLE: [f64; 3] = [1.4, 1.4, 1.6]
+
+/// Log how far off the beat this tap was and set how hard it lands.
+fn Run.record(mut r: Run, mut s: Stage, d: Dot, heard: f64) {
+    let at = if r.pending >= 0.0 { r.pending } else { heard }
+    r.pending = -1.0
+    let error = ((at - r.song.time(d.slot)) * 1000.0).round().to_i64()
+    let both = d.paired
+    let count: u64 = 0
+    for g in mut r.groups {
+        if g.slot == d.slot {
+            g.errors.push(error)
+            count = g.errors.len()
+        }
+    }
+    let energy = r.song.energy(d.slot / 8).to_u64()
+    let power = r.chart[(d.slot / 2).to_u64()].power
+    let base = if s.calm { 0.35 } else { 1.0 }
+    r.punch = base * (if power != 0 { power } else { 100i64 }).to_f64() / 100.0 * PUNCH_ENERGY[energy] * if both { PUNCH_DOUBLE[energy] } else { 1.0 }
+    if r.tune[SLAM] != 0 && both && energy == 2 && count == 2 { s.wave(r.now, (s.x, s.y), 1.5) }
+}
+
+fn Run.hit(mut r: Run, mut s: Stage, i: u64, off: f64) {
+    let d = r.dots[i]
+    r.record(mut s, d, r.clk)
+    let perfect = d.early == 0.0 && std.f64.abs(d.age - d.ap) <= r.window && off <= 0.52
+    forget(mut r.dots, i)
+    let long = r.chart[(d.slot / 2).to_u64()].hold
+    if long > 0 && r.down >= 0 { r.holding = .Some(Holding { id: r.down, pad: d.pad, slot: d.slot, t0: r.song.time(d.slot), due: r.song.time(d.slot + long * 2) }) }
+    r.chain = if perfect { r.chain + 1 } else { 0 }
+    s.marks.push(Mark { pad: d.pad, hit: true, snap: perfect, at: r.now, radius: d.radius })
+    r.taps += 1
+    let since = r.now - if r.last_hit >= 0.0 { r.last_hit } else { r.now - 1000.0 }
+    r.last_hit = r.now
+    let target = unit(1.6 - since / (r.beat() * 1000.0) * 0.5)
+    r.heat += (target - r.heat) * if target > r.heat { 0.1 } else { 0.25 }
+    r.retier(mut s)
+    if perfect {
+        r.score += 200 + 50 * std.num.min(6i64, r.chain - 1)
+        r.perfects += 1
+        r.best_chain = std.num.max(r.best_chain, r.chain)
+    } else {
+        r.score += 100
+        r.okays += 1
+    }
+    r.hits += 1
+    r.streak += 1
+    r.best = std.num.max(r.best, r.streak)
+    r.recent.push(Recent { at: r.played, ok: true })
+    if perfect {
+        s.hit_at = r.now
+        r.impact(mut s, d)
+        s.pops.push(Mark { pad: d.pad, hit: true, snap: true, at: r.now, radius: if d.radius > 0.0 { d.radius } else { DOT * s.r } })
+    }
+    let milestone = r.streak % 10 == 0
+    r.bump = if milestone { 2 } else { 1 }
+    if !milestone && (!perfect || r.now < r.medal) { return }
+    if milestone { r.medal = r.now + 425.0 }
+    r.banner_big = milestone
+    r.banner = if milestone { "${r.streak} STREAK" } else if r.chain > 1 { "PERFECT ×${r.chain}" } else { "PERFECT" }
+}
+
+/// A tap far too early only warns. A second one soon after drops the circle.
+fn Run.judge(mut r: Run, mut s: Stage, i: u64, off: f64) {
+    let d = r.dots[i]
+    let late = d.age - d.ap
+    if late < 0.0 - r.window - if d.early != 0.0 { 0.0 } else { EARLY_GRACE } {
+        if off > DOT * 1.4 { return }
+        if d.early == 0.0 {
+            r.dots[i].early = r.now
+            r.chain = 0
+        } else if r.now - d.early >= 85.0 {
+            r.drop_dot(mut s, i)
+        }
+        return
+    }
+    if d.early != 0.0 && late < 0.0 - r.window { return }
+    r.hit(mut s, i, off)
+}
+
+/// The dot of `group` closest to a touch, if any is in reach.
+fn Run.closest(r: Run, s: Stage, group: i64, p: (f64, f64)) -> Option<(u64, f64)> {
+    let best: Option<(u64, f64)> = .None
+    for i in 0..r.dots.len() {
+        if r.dots[i].group != group { continue }
+        let off = gap(s.pos(r.dots[i].pad), p) / s.r
+        if off > HIT_REACH { continue }
+        if best is .Some(b) && b.1 <= off { continue }
+        best = .Some((i, off))
+    }
+    best
+}
+
+fn Run.tap(mut r: Run, mut s: Stage, p: (f64, f64)) {
+    if r.dots.is_empty() { return }
+    let first = r.dots[0]
+    // A late circle must not steal a well-timed tap on the next one.
+    if 0.0 - first.due() > r.window {
+        let then: Option<Dot> = .None
+        for d in r.dots {
+            if d.group != first.group {
+                then = .Some(d)
+                break
+            }
+        }
+        if then is .Some(t) && std.f64.abs(t.due()) <= r.window && r.closest(s, t.group, p).is_some() {
+            while !r.dots.is_empty() && r.dots[0].group == first.group { r.drop_dot(mut s, 0) }
+            if r.closest(s, t.group, p) is .Some(b) { r.hit(mut s, b.0, b.1) }
+            return
+        }
+    }
+    if r.closest(s, first.group, p) is .Some(b) { r.judge(mut s, b.0, b.1) }
+}
+
+/// Take a pink or gold circle: throw what the other thumb holds, then hold or finish.
+fn Run.take(mut r: Run, mut s: Stage, id: i64, p: (f64, f64)) {
+    let found: Option<u64> = .None
+    for i in 0..r.dots.len() {
+        if std.f64.abs(r.dots[i].due()) < 155.0 && gap(s.pos(r.dots[i].pad), p) < s.r * GRIP_REACH {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = found else { return }
+    let event = (r.dots[i].slot / 2).to_u64()
+    if r.held is .Some(h) && h.id != id {
+        if r.flight.is_none() {
+            r.flight = .Some(Flight { from: s.pos(h.pad), to: h.event + 1, start: r.clk })
+            r.throws += 1
+        }
+        r.held = .None
+    }
+    if r.held.is_some() { return }
+    let q = r.dots[i]
+    if std.f64.abs(q.due()) > std.num.min(r.tune[WINDOW].to_f64(), r.window) { return }
+    let from = r.flight
+    let caught = from is .Some(f) && f.to == event
+    if caught { r.catches += 1 }
+    if q.kind == THROW { r.held = .Some(Held { id, pad: q.pad, event, start: p, point: p }) }
+    r.dots[i].caught = caught
+    if r.tune[STREAK] != 0 && caught && q.kind == CATCH && r.lit(event.to_i64() * 2 + 2) {
+        r.guide = .Some(Flight { from: s.pos(q.pad), to: event + 1, start: r.clk })
+        r.finishes += 1
+    }
+    r.flight = .None
+    r.hit(mut s, i, gap(s.pos(q.pad), p) / s.r)
+    if caught && from is .Some(f) && !s.calm {
+        let b = s.pos(q.pad)
+        let far = std.num.max(gap(f.from, b), 1.0)
+        let big = q.kind == CATCH
+        s.vx += (b.0 - f.from.0) / far * if big { 7.0 } else { 5.0 }
+        s.vy += (b.1 - f.from.1) / far * if big { 7.0 } else { 5.0 }
+        s.wave(r.now, b, if big { 1.5 } else { 1.0 })
+    }
+}
+
+/// Where a held ball is going.
+pub fn Run.goal(r: Run, s: Stage, h: Held) -> (f64, f64) {
+    let next = r.chart[h.event + 1]
+    s.pos(if next.both() && h.pad != R { next.b } else { next.a })
+}
+
+pub const DOWN: u32 = 0
+pub const MOVED: u32 = 1
+pub const UP: u32 = 2
+pub const CANCEL: u32 = 3
+
+/// A touch. `heard` is the song second the player was hearing when it happened.
+pub fn Run.touch(mut r: Run, mut s: Stage, kind: u32, id: i64, p: (f64, f64), heard: f64) {
+    if kind == DOWN {
+        r.presses += 1
+        r.pending = heard
+        r.down = id
+        let used = false
+        for i in 0..r.dots.len() {
+            let d = r.dots[i]
+            if d.due() >= 330.0 || gap(s.pos(d.pad), p) >= s.r * HIT_REACH { continue }
+            if d.kind == THROW || d.kind == CATCH {
+                r.take(mut s, id, p)
+                used = true
+            } else if d.kind != PLAIN { used = r.grab(mut s, id, i, p) }
+            break
+        }
+        if !used { r.tap(mut s, p) }
+        r.down = -1
+        return
+    }
+    r.glide(mut s, kind, id, p, heard)
+    let .Some(h) = r.held else { return }
+    if h.id != id { return }
+    if kind == MOVED {
+        r.held = .Some(Held { point: p, ..h })
+        return
+    }
+    r.held = .None
+    let a = s.pos(h.pad)
+    let b = r.goal(s, h)
+    let dx = p.0 - h.start.0
+    let dy = p.1 - h.start.1
+    let far = std.f64.hypot(dx, dy) >= s.r * std.num.min(r.tune[FLICK], 60i64).to_f64() / 1000.0
+    if kind == UP && far && r.clk < r.time(h.event + 1) && dx * (b.0 - a.0) + dy * (b.1 - a.1) > 0.0 {
+        r.flight = .Some(Flight { from: a, to: h.event + 1, start: r.clk })
+        r.throws += 1
+    }
+}
+
+/// One frame. `heard` is the song second now reaching the ears, below zero while the sound is not running.
+pub fn Run.step(mut r: Run, mut s: Stage, now: f64, heard: f64) {
+    let dt = now - r.now
+    r.now = now
+    r.clk += dt / 1000.0
+    if heard >= 0.0 {
+        let off = heard - r.clk
+        r.clk += if std.f64.abs(off) > 0.07 { off } else { off * 0.06 }
+    }
+    if r.clk >= r.until {
+        r.ended = EXCERPT
+        return
+    }
+    if r.clk >= r.song.length {
+        r.ended = COMPLETE
+        return
+    }
+    if r.held is .Some(h) && r.clk >= r.time(h.event + 1) { r.held = .None }
+    if r.flight is .Some(f) && r.clk > r.time(f.to) + 0.17 { r.flight = .None }
+    r.glide_step(mut s)
+    if r.guide is .Some(g) && (r.clk >= r.time(g.to) || r.touched(g.to)) { r.guide = .None }
+    if dt <= 100.0 { r.played += dt }
+    if now < r.track { return }
+    for d in mut r.dots { d.age += dt }
+    if dt > 100.0 {
+        // The song went on during a stall. Expired circles go without a penalty.
+        let i: u64 = 0
+        while i < r.dots.len() { if r.dots[i].age > r.dots[i].ap + r.window { forget(mut r.dots, i) } else { i += 1 } }
+        return
+    }
+    let i: u64 = 0
+    while i < r.dots.len() { if r.dots[i].age >= r.dots[i].life { r.drop_dot(mut s, i) } else { i += 1 } }
+    if r.last_hit >= 0.0 && now - r.last_hit > std.num.max(1200.0, r.beat() * 2500.0) {
+        r.heat = std.num.max(0.0, r.heat - dt * 0.0004)
+        r.retier(mut s)
+    }
+    r.top = if r.heat >= 0.9 { std.num.min(1400.0, r.top + dt) } else { std.num.max(0.0, r.top - dt * 1.6) }
+    r.spawn()
+}
+
+fn Run.touched(r: Run, event: u64) -> bool {
+    for g in r.groups { if g.slot == event.to_i64() * 2 && !g.errors.is_empty() { return true } }
+    false
+}
+
+// ---------- Tests: play a chart with perfect, careless and wild hands ----------
+
+priv fn test_run(level: u64) -> Run {
+    let song = SONGS[0]
+    Run.begin(song, DEFAULT_TUNE, compose(song, DEFAULT_TUNE), level, 0.0, .None, 0)
+}
+
+/// Play `seconds` of a song, tapping every circle `late` ms after its beat. `flick` also throws the pink ones.
+priv fn test_play(late: f64, seconds: f64, flick: bool, hands: bool) -> Run {
+    let r = test_run(1)
+    let s = Stage.fresh(7)
+    let now: f64 = 0.0
+    while now < seconds * 1000.0 && r.ended == PLAYING {
+        now += 8.0
+        r.step(mut s, now, now / 1000.0)
+        if !hands { continue }
+        while !r.dots.is_empty() && r.dots[0].due() <= 0.0 - late {
+            let d = r.dots[0]
+            let p = s.pos(d.pad)
+            let n = r.dots.len()
+            r.touch(mut s, DOWN, d.slot, p, r.clk)
+            if flick && r.held is .Some(h) {
+                let b = r.goal(s, h)
+                r.touch(mut s, UP, h.id, mix(p, b, 0.4), r.clk)
+            } else {
+                r.touch(mut s, UP, d.slot, p, r.clk)
+            }
+            assert r.dots.len() < n
+        }
+    }
+    r
+}
+
+test "perfect hands finish the song with no miss" {
+    let r = test_play(0.0, SONGS[0].length + 5.0, true, true)
+    assert r.ended == COMPLETE && r.misses == 0 && r.okays == 0
+    assert r.perfects > 170 && r.streak == r.perfects && r.best == r.streak
+    assert r.throws > 20 && r.catches == r.throws
+}
+
+test "a lazy tap on pink costs nothing" {
+    let r = test_play(0.0, 40.0, false, true)
+    assert r.misses == 0 && r.throws == 0 && r.catches == 0
+}
+
+test "late hands miss nothing until they leave the window" {
+    let r = test_play(100.0, 30.0, true, true)
+    assert r.misses == 0 && r.okays == 0
+}
+
+test "no hands breaks every streak and scores nothing" {
+    let r = test_play(0.0, 30.0, false, false)
+    assert r.score == 0 && r.misses > 20 && r.streak == 0
+}
+
+test "a missed double is one miss" {
+    let r = test_play(0.0, 30.0, false, false)
+    let seen: i64 = 0
+    for g in r.groups { if r.song.time(g.slot) * 1000.0 + LATE < 30000.0 { seen += 1 } }
+    assert r.misses == seen
+}
+
+test "a long stall drops circles without a penalty" {
+    let r = test_run(1)
+    let s = Stage.fresh(7)
+    let now: f64 = 0.0
+    while now < 2600.0 {
+        now += 8.0
+        r.step(mut s, now, now / 1000.0)
+    }
+    let before = r.misses
+    r.step(mut s, now + 900.0, now / 1000.0 + 0.9)
+    assert r.misses == before
+}

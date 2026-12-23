@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-audio="mp3">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090f1b">
+<title>Ring · Blood</title>
+<link rel="stylesheet" href="blood.css">
+<body>
+<canvas id="cv"></canvas>
+<div class="panel" id="top">
+  <button id="points" aria-label="Pause and open the scoreboard"><b id="sScore">0</b> points <span id="chain"></span> <i>›</i></button>
+  <div id="streakTrack"><i></i></div>
+  <div class="tiles">
+    <div class="now"><b id="sNow">0</b><span>Streak</span></div>
+    <div><b id="sBest">0</b><span>Best streak</span></div>
+    <div><b id="sAcc">0%</b><span>Accuracy</span></div>
+  </div>
+</div>
+<div id="word" aria-hidden="true"></div>
+<div id="hitBanner" aria-hidden="true"></div>
+<div class="panel" id="bottom"><span id="cue"></span><button id="stop">Stop</button></div>
+<div id="rl"><main><h1>Opening Ring…</h1><p>If this takes more than a few seconds, reload the page.</p></main></div>
+<script src="blood.js" defer></script>
+</html>

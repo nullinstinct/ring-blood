@@ -1,0 +1,190 @@
+/// Moves as JSON, byte for byte what the browser game writes, so patterns and play logs are shared.
+namespace ring
+
+pub const KIND_ID: [str; 9] = ["tap", "double", "grip", "sweep", "circle", "swing", "snap", "rest", "slide"]
+
+/// Append `s` as a JSON string.
+pub fn quote(mut o: std.bytes.Bytes, s: str) { o.push_str(std.json.encode(s)) }
+
+fn field(mut o: std.bytes.Bytes, key: str, v: i64) {
+    o.push_str(",\"")
+    o.push_str(key)
+    o.push_str("\":")
+    o.push_i64(v)
+}
+fn pad_field(mut o: std.bytes.Bytes, key: str, p: u8) {
+    o.push_str(",\"")
+    o.push_str(key)
+    o.push_str("\":\"")
+    o.push_str(PAD[p.to_u64()])
+    o.push_str("\"")
+}
+
+pub fn Move.write(m: Move, mut o: std.bytes.Bytes, locks: bool) {
+    o.push_str("{\"type\":\"")
+    o.push_str(KIND_ID[m.kind.to_u64()])
+    o.push_str("\"")
+    match m.kind {
+        0 => pad_field(mut o, "pos", m.a)
+        1 => {
+            pad_field(mut o, "a", m.a)
+            pad_field(mut o, "b", m.b)
+            field(mut o, "power", m.n)
+        }
+        2 => {
+            pad_field(mut o, "from", m.a)
+            pad_field(mut o, "to", m.b)
+            field(mut o, "throws", m.n)
+        }
+        3 => {
+            o.push_str(if m.left { ",\"side\":\"L\"" } else { ",\"side\":\"R\"" })
+            field(mut o, "shape", m.x)
+            field(mut o, "reps", m.n)
+        }
+        4 => {
+            pad_field(mut o, "start", m.a)
+            field(mut o, "cw", m.x)
+            field(mut o, "steps", m.n)
+            field(mut o, "mid", m.y)
+        }
+        5 => {
+            field(mut o, "width", m.x)
+            field(mut o, "height", m.y)
+            field(mut o, "reps", m.n)
+        }
+        6 => {
+            pad_field(mut o, "dest", m.a)
+            field(mut o, "alt", m.x)
+            field(mut o, "reps", m.n)
+        }
+        8 => {
+            pad_field(mut o, "from", m.a)
+            field(mut o, "cw", m.x)
+            field(mut o, "reach", m.n)
+            field(mut o, "beats", if m.left { 1 } else { 2 })
+            field(mut o, "pair", m.y)
+        }
+        _ => field(mut o, "beats", m.n)
+    }
+    if m.slow { field(mut o, "slow", 1) }
+    if locks && m.lock { field(mut o, "lock", 1) }
+    o.push_str("}")
+}
+
+pub fn write_moves(mut o: std.bytes.Bytes, seq: [Move], locks: bool) {
+    o.push_str("[")
+    for i in 0..seq.len() {
+        if i > 0 { o.push_str(",") }
+        seq[i].write(mut o, locks)
+    }
+    o.push_str("]")
+}
+
+pub fn moves_text(seq: [Move], locks: bool) -> str {
+    let o = std.bytes.Bytes.new()
+    write_moves(mut o, seq, locks)
+    text_of(o)
+}
+
+pub fn text_of(o: std.bytes.Bytes) -> str { o.to_str() ?? "" }
+
+pub fn pad_named(name: str) -> Option<u8> {
+    for i in 0..7u64 { if PAD[i] == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+fn read_pad(c: std.json.Cursor, key: str, old: u8) -> u8 fails { std.json.Bad } { pad_named(c.str_or(key, "")?) ?? old }
+/// A number kept inside the range the editor allows, so a hand-edited file cannot build an endless move.
+fn read_int(c: std.json.Cursor, key: str, old: i64, lo: i64, hi: i64) -> i64 fails { std.json.Bad } {
+    std.num.clamp(c.i64_or(key, old)?, lo, hi)
+}
+
+/// One move. `.None` for a type this version does not know.
+pub fn read_move(c: std.json.Cursor) -> Option<Move> fails { std.json.Bad } {
+    let name = c.str_or("type", "")?
+    let kind: u8 = 255
+    for i in 0..KINDS { if KIND_ID[i] == name { kind = i.to_u8() } }
+    if kind == 255 { return .None }
+    let m = Move.fresh(kind)
+    match kind {
+        0 => m.a = read_pad(c, "pos", m.a)?
+        1 => {
+            m.a = read_pad(c, "a", m.a)?
+            m.b = read_pad(c, "b", m.b)?
+            m.n = read_int(c, "power", m.n, 40, 160)?
+        }
+        2 => {
+            m.a = read_pad(c, "from", m.a)?
+            m.b = read_pad(c, "to", m.b)?
+            m.n = read_int(c, "throws", m.n, 1, 5)?
+        }
+        3 => {
+            m.left = c.str_or("side", "R")? == "L"
+            m.x = read_int(c, "shape", m.x, 0, 1)?
+            m.n = read_int(c, "reps", m.n, 1, 8)?
+        }
+        4 => {
+            m.a = read_pad(c, "start", m.a)?
+            m.x = read_int(c, "cw", m.x, 0, 1)?
+            m.n = read_int(c, "steps", m.n, 1, 16)?
+            m.y = read_int(c, "mid", m.y, 0, 1)?
+        }
+        5 => {
+            m.x = read_int(c, "width", m.x, 0, 1)?
+            m.y = read_int(c, "height", m.y, 0, 1)?
+            m.n = read_int(c, "reps", m.n, 1, 8)?
+        }
+        6 => {
+            m.a = read_pad(c, "dest", m.a)?
+            m.x = read_int(c, "alt", m.x, 0, 1)?
+            m.n = read_int(c, "reps", m.n, 1, 8)?
+        }
+        8 => {
+            m.a = read_pad(c, "from", m.a)?
+            if m.a >= 6 { m.a = TR }
+            m.x = read_int(c, "cw", m.x, 0, 1)?
+            m.n = read_int(c, "reach", m.n, 1, 3)?
+            m.left = c.i64_or("beats", 2)? == 1
+            m.y = read_int(c, "pair", m.y, 0, 1)?
+        }
+        _ => m.n = read_int(c, "beats", m.n, 1, 8)?
+    }
+    m.slow = c.i64_or("slow", 0)? != 0
+    m.lock = c.i64_or("lock", 0)? != 0
+    .Some(m)
+}
+
+pub fn read_moves(c: std.json.Cursor) -> Vec<Move> fails { std.json.Bad } {
+    let out: Vec<Move> = []
+    let list = c
+    while list.next_elem()? is .Some(q) { if read_move(q)? is .Some(m) { out.push(m) } }
+    out
+}
+
+/// The 32-bit FNV-1a hash the play log uses to name maps.
+@overflow(wrap)
+pub fn hash(text: str) -> str {
+    let h: u32 = 0x811c9dc5
+    for c in text.chars() { h = (h ^ c) * 0x01000193u32 }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8u32 {
+        let d = ((h >> (28u32 - i * 4u32)) & 15u32).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+test "moves survive a round trip" {
+    for kind in 0..8u8 {
+        let m = Move { slow: kind == 0, lock: true, ..Move.fresh(kind) }
+        let text = moves_text([m], true)
+        let back = read_moves(std.json.Cursor.new(text))?
+        assert back.len() == 1 && back[0] == m
+    }
+}
+
+test "text matches the browser game" {
+    assert moves_text([Move.fresh(CIRCLE)], true) == "[{\"type\":\"circle\",\"start\":\"TR\",\"cw\":1,\"steps\":4,\"mid\":0}]"
+    assert hash("") == "811c9dc5" && hash("a") == "e40c292c"
+}

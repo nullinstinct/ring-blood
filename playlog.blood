@@ -1,0 +1,407 @@
+/// The play log: every run from the ring editor, how its map was made, each hit's timing, and the verdict.
+/// Same entries as the browser game writes, so one ranking tool can read both.
+namespace ring
+
+const REASONS: [(str, str); 9] = [
+    ("dance", "Thumbs dancing"), ("music", "Follows the music"), ("busy", "Too busy"), ("bullet", "Bullet hell"), ("boring", "Boring")
+    ("samey", "Same-y"), ("offbeat", "Off the music"), ("reach", "Awkward reach"), ("fast", "Too fast")
+]
+const VERDICTS: [str; 4] = ["", "keep", "meh", "kill"]
+const PICKS: [str; 4] = ["", "that", "same", "this"]
+/// Fields an entry can live without once the server has it.
+const HEAVY: [str; 5] = ["seq", "pads", "energy", "tune", "result"]
+const MUTABLE: [str; 7] = ["id", "rev", "verdict", "reasons", "note", "vs", "rated"]
+
+/// `core` is the part that never changes after the run, kept as the JSON it will be sent as.
+pub struct Entry {
+    id: str, core: str, rev: i64 = 1, sent: i64 = 0, song: str, map: str, label: str, summary: str = "", proto: str = ""
+    verdict: u64 = 0, reasons: u32 = 0, note: str = "", vs: str = "", vs_map: str = "", pick: u64 = 0, rated: i64 = 0, slim: bool = false
+}
+struct Pending { id: str, core: str, at: i64, start: i64, beats: i64, song: str, map: str, label: str }
+pub struct Log { entries: Vec<Entry> = [], shown: str = "", pending: Option<Pending> = .None, sync: str = "", waiting: bool = false, again: bool = false }
+
+/// The JSON fields of an object, minus the ones named, ready to be put back in one.
+fn fields_without(c: std.json.Cursor, drop: [str]) -> str fails { std.json.Bad } {
+    let o = ""
+    let walk = c
+    while walk.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let skip = false
+        for d in drop { if d == key { skip = true } }
+        if skip { continue }
+        if !o.is_empty() { o.push(",") }
+        o.push(std.json.encode(key))
+        o.push(":")
+        o.push(std.bytes.to_str(f.value.raw()?) ?? "null")
+    }
+    o
+}
+
+fn label_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(g) = c.opt_field("gen")? else { return "Sequence" }
+    let action = g.str_or("action", "")?
+    let name = match action {
+        "whole" => "Whole song"
+        "shuffle" => "Shuffle"
+        "reroll" => "Reroll"
+        "record" => "Recording"
+        "load" => g.opt_str("name")? ?? "Pattern"
+        _ => "Sequence"
+    }
+    let seed = g.i64_or("seed", 0)?
+    "${name}${if seed != 0 { " #${seed}" } else { "" }}${if g.bool_or("edited", false)? && action != "unknown" { " · edited" } else { "" }}"
+}
+
+fn summary_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(r) = c.opt_field("result")? else { return "" }
+    if r.kind()? == std.json.Kind.Null { return "" }
+    let error = if r.opt_i64("medianAbsError")? is .Some(ms) { " · ±${ms} ms" } else { "" }
+    "${if r.bool_or("finished", false)? { "Finished" } else { "Stopped" }} · ${r.i64_or("perfects", 0)?} perfect · ${r.i64_or("okays", 0)?} okay · ${r.i64_or("misses", 0)?} missed${error}"
+}
+
+fn read_entry(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
+    let e = Entry {
+        id: c.field("id")?.as_str()?, core: fields_without(c, MUTABLE)?, rev: c.i64_or("rev", 1)?, song: c.field("song")?.str_or("id", "")?
+        map: c.str_or("map", "")?, label: label_of(c)?, summary: summary_of(c)?, proto: c.str_or("proto", "")?, note: c.opt_str("note")? ?? "", rated: c.opt_i64("rated")? ?? 0, slim: c.bool_or("slim", false)?
+    }
+    let verdict = c.opt_str("verdict")? ?? ""
+    for i in 1..4u64 { if VERDICTS[i] == verdict { e.verdict = i } }
+    if c.opt_field("reasons")? is .Some(list) {
+        while list.next_elem()? is .Some(q) {
+            let key = q.as_str()?
+            for i in 0..REASONS.len() { if REASONS[i].0 == key { e.reasons = e.reasons | (1u32 << i.to_u32()) } }
+        }
+    }
+    if c.opt_field("vs")? is .Some(v) && v.kind()? != std.json.Kind.Null {
+        e.vs = v.str_or("id", "")?
+        e.vs_map = v.str_or("map", "")?
+        let picked = v.str_or("pick", "")?
+        for i in 1..4u64 { if PICKS[i] == picked { e.pick = i } }
+    }
+    e
+}
+
+pub fn Log.read(mut l: Log, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    let .Some(list) = c.opt_field("entries")? else { return }
+    while list.next_elem()? is .Some(q) { l.entries.push(read_entry(q)?) }
+    let .Some(sent) = c.opt_field("sent")? else { return }
+    while sent.next_field()? is .Some(f) {
+        let id = f.key_str()?
+        let rev = f.value.as_i64()?
+        for e in mut l.entries { if e.id == id { e.sent = rev } }
+    }
+}
+
+fn Entry.write(e: Entry, mut o: std.bytes.Bytes) {
+    o.push_str("{\"id\":\"${e.id}\",\"rev\":${e.rev},${e.core},\"verdict\":${if e.verdict > 0 { "\"${VERDICTS[e.verdict]}\"" } else { "null" }},\"reasons\":[")
+    let first = true
+    for i in 0..REASONS.len() {
+        if (e.reasons >> i.to_u32()) & 1u32 == 0 { continue }
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("\"${REASONS[i].0}\"")
+    }
+    o.push_str("],\"note\":")
+    quote(mut o, e.note)
+    o.push_str(",\"vs\":${if e.pick > 0 { "{\"id\":\"${e.vs}\",\"map\":\"${e.vs_map}\",\"pick\":\"${PICKS[e.pick]}\"}" } else { "null" }}")
+    if e.rated > 0 { o.push_str(",\"rated\":${e.rated}") }
+    o.push_str("}")
+}
+
+fn write_entries(mut o: std.bytes.Bytes, list: [Entry]) {
+    o.push_str("[")
+    for i in 0..list.len() {
+        if i > 0 { o.push_str(",") }
+        list[i].write(mut o)
+    }
+    o.push_str("]")
+}
+
+fn App.save_log(mut a: App) {
+    // Older entries the server already holds keep only what the card needs.
+    let n = a.log.entries.len()
+    for i in 0..n {
+        if i + 40 >= n || a.log.entries[i].slim || a.log.entries[i].sent != a.log.entries[i].rev { continue }
+        let core = try { fields_without(std.json.Cursor.new("{${a.log.entries[i].core}}"), HEAVY)? } catch { std.json.Bad { .. } => a.log.entries[i].core.clone() }
+        a.log.entries[i].core = "${core},\"slim\":true"
+        a.log.entries[i].summary = ""
+        a.log.entries[i].slim = true
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"entries\":")
+    write_entries(mut o, a.log.entries)
+    o.push_str(",\"sent\":{")
+    let first = true
+    for e in a.log.entries {
+        if e.sent == 0 { continue }
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("\"${e.id}\":${e.sent}")
+    }
+    o.push_str("}}")
+    a.tell(["store", "log", text_of(o)])
+}
+
+/// Just before a run from the editor: note the map exactly as it will be played.
+pub fn App.log_start(mut a: App, proto: str, chart_holds: bool) {
+    let song = a.track()
+    let d = a.ed
+    let (from, to) = d.range()
+    let (lo, hi) = d.part ?? (0u64, d.seq.len() - 1)
+    let start = d.start + 2 * from
+    let seq = moves_text(d.seq.slice(lo, hi + 1), false)
+    let whole_seq = moves_text(d.seq, true)
+    let map = hash("${song.id}@${start}:${seq}")
+    let o = std.bytes.Bytes.new()
+    o.push_str("\"v\":1,\"engine\":\"blood\",\"at\":${a.epoch},\"device\":")
+    quote(mut o, a.device)
+    o.push_str(",\"song\":{\"id\":\"${song.id}\",\"name\":")
+    quote(mut o, song.name)
+    o.push_str(",\"bpm\":${song.bpm},\"lead\":${song.lead},\"version\":1},\"start\":${start},\"beats\":${to - from},\"startTime\":${std.text.fmt_f64_fixed(song.time(start), 3)}")
+    o.push_str(",\"part\":${if d.part.is_some() { "[${lo},${hi}]" } else { "null" }},\"gen\":{\"action\":\"${if d.made.action.is_empty() { "unknown" } else { d.made.action }}\",\"seed\":${d.made.seed}")
+    if !d.made.name.is_empty() {
+        o.push_str(",\"name\":")
+        quote(mut o, d.made.name)
+    }
+    o.push_str(",\"edited\":${d.made.hash != hash(whole_seq)}},\"map\":\"${map}\",\"sequence\":\"${hash("${song.id}@${d.start}:${whole_seq}")}\",\"loop\":${d.looping},\"fill\":${d.fill},\"seq\":${seq},\"pads\":[")
+    let cells = d.cells()
+    let energy = ""
+    for i in from..to {
+        let b = cells[i.to_u64()].beat
+        let text = if b.rest { "-" } else { PAD[b.a.to_u64()].clone() }
+        if b.both() {
+            text.push("+${PAD[b.b.to_u64()]}")
+            if b.power != 0 && b.power != 100 { text.push("!${b.power}") }
+        }
+        if b.kind == THROW { text.push(">") }
+        if b.kind == CATCH { text.push("<") }
+        if b.kind == SLIDE_ON { text.push("{") }
+        if b.kind == SLIDE_OFF { text.push("}") }
+        if d.slow(song, b, i) > 0.0 { text.push("~") }
+        o.push_str("${if i > from { "," } else { "" }}\"${text}\"")
+        energy.push("${song.energy((d.start / 2 + i) / 4)}")
+    }
+    o.push_str("],\"energy\":\"${energy}\",\"tune\":")
+    write_tune(mut o, a.tune())
+    o.push_str(",\"mix\":${a.active}")
+    if !proto.is_empty() {
+        o.push_str(",\"proto\":")
+        quote(mut o, proto)
+    }
+    let slides: Vec<str> = []
+    for i in from..to {
+        let b = cells[i.to_u64()].beat
+        if b.kind == SLIDE_ON { slides.push("[${i - from},${std.num.max(b.turn, 0 - b.turn)},[${if b.turn > 0 { "1" } else { "-1" }}${if b.both() { if b.turn > 0 { ",-1" } else { ",1" } } else { "" }}]]") }
+    }
+    if !slides.is_empty() { o.push_str(",\"slides\":[${std.text.join(slides, ",")}]") }
+    if chart_holds {
+        let beats: Vec<Event> = []
+        for i in from..to {
+            let b = cells[i.to_u64()].beat
+            beats.push(Event { a: b.a, b: b.b, kind: b.kind, rest: b.rest, fill: d.slow(song, b, i) })
+        }
+        let n = beats.len()
+        add_holds(mut beats, 0, n, song.beat())
+        let holds: Vec<str> = []
+        for i in 0..n { if beats[i].hold > 0 { holds.push("[${i},${beats[i].hold}]") } }
+        if !holds.is_empty() { o.push_str(",\"holds\":[${std.text.join(holds, ",")}]") }
+    }
+    a.log.pending = .Some(Pending { id: a.fresh_id.clone(), core: text_of(o), at: a.epoch, start, beats: to - from, song: song.id.clone(), map: map.clone(), label: "" })
+}
+
+/// Add the result: for each beat, null if the run never got there, else how early or late each tap was.
+pub fn App.log_finish(mut a: App, r: Run, reason: u8) {
+    let .Some(p) = std.mem.take(mut a.log.pending) else { return }
+    let hits = ""
+    let errors: Vec<i64> = []
+    let reached: i64 = 0
+    let sum: i64 = 0
+    for i in 0..p.beats {
+        if i > 0 { hits.push(",") }
+        let found = false
+        for g in r.groups {
+            if found || g.slot != p.start + i * 2 { continue }
+            found = true
+            reached += 1
+            hits.push("[")
+            for k in 0..g.errors.len() {
+                hits.push("${if k > 0 { "," } else { "" }}${g.errors[k]}")
+                errors.push(std.num.max(g.errors[k], 0 - g.errors[k]))
+                sum += g.errors[k]
+            }
+            hits.push("]")
+        }
+        if !found { hits.push("null") }
+    }
+    if reason == STOPPED && reached == 0 { return } // stopped in the count-in: not a play
+    errors.sort()
+    let n = errors.len().to_i64()
+    let mean = if n > 0 { "${(sum.to_f64() / n.to_f64()).round().to_i64()}" } else { "null" }
+    let median = if n > 0 { "${errors[(n / 2).to_u64()]}" } else { "null" }
+    let extra = ""
+    if !r.lets.is_empty() {
+        let all: Vec<str> = []
+        for q in r.lets { all.push("\"${(q.slot - p.start) / 2}\":[${q.off},\"${LET_NAME[q.verdict.to_u64()]}\"]") }
+        extra.push(",\"lets\":{${std.text.join(all, ",")}}")
+    }
+    if !r.slid.is_empty() {
+        let all: Vec<str> = []
+        for i in 0..r.slid.len() {
+            let n: u64 = 0
+            let first = true
+            for j in 0..r.slid.len() {
+                if r.slid[j] != r.slid[i] { continue }
+                n += 1
+                if j < i { first = false }
+            }
+            if first { all.push("\"${(r.slid[i] - p.start) / 2}\":${n}") }
+        }
+        extra.push(",\"slid\":{${std.text.join(all, ",")}}")
+    }
+    let core = "${p.core},\"result\":{\"reason\":\"${REASON[reason.to_u64()]}\",\"finished\":${reason == EXCERPT},\"seconds\":${std.text.fmt_f64_fixed(r.played / 1000.0, 1)},\"reached\":${reached},\"perfects\":${r.perfects},\"okays\":${r.okays},\"misses\":${r.misses},\"best\":${r.best_chain},\"score\":${r.score},\"presses\":${r.presses},\"taps\":${n},\"meanError\":${mean},\"medianAbsError\":${median},\"hits\":[${hits}]${extra}}"
+    let c = std.json.Cursor.new("{\"id\":\"${p.id}\",${core}}")
+    let made: Option<Entry> = try { Option.Some(read_entry(c)?) } catch { std.json.Bad { .. } => Option<Entry>.None }
+    let .Some(e) = made else { return }
+    a.log.shown = p.id.clone()
+    a.log.entries.push(e.clone())
+    a.save_log()
+    a.sync_log()
+}
+
+fn Log.find(l: Log, id: str) -> Option<u64> {
+    for i in 0..l.entries.len() { if l.entries[i].id == id { return .Some(i) } }
+    .None
+}
+/// The last different map on the same song, for "better or worse than that one?".
+fn Log.previous(l: Log, i: u64) -> Option<u64> {
+    for back in 1..=std.num.min(i, 12u64) {
+        let q = l.entries[i - back]
+        if q.song == l.entries[i].song && q.map != l.entries[i].map { return .Some(i - back) }
+    }
+    .None
+}
+
+fn mark(act: str, value: u64, label: str, on: bool) -> str { "<button data-pl='${act}' data-i='${value}' class='${if on { "on" } else { "" }}'>${label}</button>" }
+
+/// The rating card for the run just played.
+pub fn App.card_html(a: App) -> str {
+    let .Some(i) = a.log.find(a.log.shown) else { return "" }
+    let e = a.log.entries[i]
+    if e.song != a.track().id || e.summary.is_empty() { return "" }
+    let h = "<section id='plCard' class='plCard${if e.verdict > 0 { " rated" } else { "" }}'><div class='plHead'><b>${if e.verdict > 0 { "Rated · " } else { "Rate that run · " }}${esc(e.label)}</b><button data-pl='close' aria-label='Hide'>✕</button></div><small>${e.summary}</small><div class='plVerdict'>"
+    h.push("${mark("verdict", 1, "👍 Keep", e.verdict == 1)}${mark("verdict", 2, "😐 Meh", e.verdict == 2)}${mark("verdict", 3, "👎 Kill", e.verdict == 3)}</div><div class='plChips'>")
+    for k in 0..REASONS.len() { h.push(mark("reason", k, REASONS[k].1, (e.reasons >> k.to_u32()) & 1u32 == 1)) }
+    h.push(mark("note", 0, if e.note.is_empty() { "✎ Note" } else { "✎ ${esc(clip(e.note, 40))}" }, !e.note.is_empty()))
+    h.push("</div>")
+    if a.log.previous(i) is .Some(k) {
+        let q = a.log.entries[k]
+        h.push("<div class='plVs'><span>vs the map before · ${esc(q.label)}${if q.verdict > 0 { " (${VERDICTS[q.verdict]})" } else { "" }}</span><div>")
+        h.push("${mark("vs", 1, "◀ That one", e.pick == 1)}${mark("vs", 2, "Same", e.pick == 2)}${mark("vs", 3, "This one ▶", e.pick == 3)}</div></div>")
+    }
+    h.push("</section>")
+    h
+}
+
+pub fn App.rate(mut a: App, e: Event2) {
+    if e.act == "export" {
+        let o = std.bytes.Bytes.new()
+        o.push_str("{\"exported\":${a.epoch},\"device\":")
+        quote(mut o, a.device)
+        o.push_str(",\"entries\":")
+        write_entries(mut o, a.log.entries)
+        o.push_str("}")
+        a.tell(["save", "ring-playlog", text_of(o)])
+        return
+    }
+    let .Some(i) = a.log.find(a.log.shown) else { return }
+    let v = std.num.max(0i64, e.i).to_u64()
+    match e.act {
+        "close" => {
+            a.log.shown = ""
+            a.tell(["html", "plSlot", ""])
+            return
+        }
+        "verdict" => if v < 4 { a.log.entries[i].verdict = if a.log.entries[i].verdict == v { 0 } else { v } }
+        "reason" => if v < REASONS.len() { a.log.entries[i].reasons = a.log.entries[i].reasons ^ (1u32 << v.to_u32()) }
+        "vs" => {
+            let .Some(k) = a.log.previous(i) else { return }
+            if v > 3 { return }
+            let (id, map) = (a.log.entries[k].id.clone(), a.log.entries[k].map.clone())
+            a.log.entries[i].pick = if a.log.entries[i].pick == v { 0 } else { v }
+            a.log.entries[i].vs = move id
+            a.log.entries[i].vs_map = move map
+        }
+        "note" => {
+            a.tell(["ask", "prompt", "What did it feel like?", a.log.entries[i].note.clone(), "note"])
+            return
+        }
+        _ => return
+    }
+    a.rated(i)
+}
+
+pub fn App.set_note(mut a: App, text: str) {
+    let .Some(i) = a.log.find(a.log.shown) else { return }
+    a.log.entries[i].note = clip(text.trim(), 300)
+    a.rated(i)
+}
+
+fn App.rated(mut a: App, i: u64) {
+    a.log.entries[i].rev += 1
+    a.log.entries[i].rated = a.epoch
+    a.save_log()
+    a.tell(["html", "plSlot", a.card_html()])
+    a.tell(["after", "900", "log"])
+}
+
+/// Send what the server has not seen, 20 plays at a time.
+pub fn App.sync_log(mut a: App) {
+    if a.log.waiting {
+        a.log.again = true
+        return
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"entries\":[")
+    let n: u64 = 0
+    for e in a.log.entries {
+        if e.sent == e.rev || e.slim || n >= 20 { continue }
+        if n > 0 { o.push_str(",") }
+        e.write(mut o)
+        n += 1
+    }
+    if n == 0 { return }
+    o.push_str("]}")
+    a.log.waiting = true
+    a.tell(["post", "_playlog", text_of(o), "log"])
+}
+
+pub fn App.log_reply(mut a: App, status: i64, body: str) fails { std.json.Bad } {
+    a.log.waiting = false
+    let saved = false
+    if status >= 200 && status < 300 && std.json.Cursor.new(body).opt_field("saved")? is .Some(list) {
+        while list.next_elem()? is .Some(q) {
+            let id = q.index(0)?.as_str()?
+            let rev = q.index(1)?.as_i64()?
+            for e in mut a.log.entries { if e.id == id { e.sent = rev } }
+            saved = true
+        }
+        a.save_log()
+    }
+    a.log.sync = if saved { if a.secure { "All plays saved to Cloudflare" } else { "All plays are on the Mac" } } else if status == 403 { if a.secure { "Sign in again to send plays · they wait on this device" } else { "Pair this phone on the playtime dashboard to send plays to the Mac" } } else if status == 404 { "Plays stay on this device here · use Export" } else { "Not reachable · plays wait on this device" }
+    a.tell(["text", "plSync", a.log.status()])
+    let more = a.log.again
+    a.log.again = false
+    if saved || more { a.sync_log() }
+}
+
+pub fn Log.status(l: Log) -> str {
+    let (rated, wait) = (0i64, 0i64)
+    for e in l.entries {
+        if e.verdict > 0 { rated += 1 }
+        if e.sent != e.rev && !e.slim { wait += 1 }
+    }
+    let n = l.entries.len()
+    "${n} play${if n == 1 { "" } else { "s" }} logged · ${rated} rated${if wait > 0 { " · ${wait} waiting" } else { "" }}${if l.sync.is_empty() { "" } else { " · ${l.sync}" }}"
+}

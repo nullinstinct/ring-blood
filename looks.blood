@@ -1,0 +1,76 @@
+/// Colour looks. Every colour is written once, in green; a look turns its hue but keeps it looking equally bright.
+namespace ring
+
+struct Look { name: str, hues: [f64; 4], sat: f64, fan: f64 }
+pub const LOOKS: u64 = 10
+const LOOK: [Look; 10] = [
+    Look { name: "Deep green", hues: [150.0, 150.0, 150.0, 150.0], sat: 1.0, fan: 24.0 }
+    Look { name: "Ocean", hues: [203.0, 203.0, 203.0, 203.0], sat: 1.45, fan: -32.0 }
+    Look { name: "Violet", hues: [266.0, 266.0, 266.0, 266.0], sat: 1.35, fan: 46.0 }
+    Look { name: "Ember", hues: [17.0, 17.0, 17.0, 17.0], sat: 1.7, fan: 26.0 }
+    Look { name: "Rose", hues: [338.0, 338.0, 338.0, 338.0], sat: 1.35, fan: -44.0 }
+    Look { name: "Gold", hues: [41.0, 41.0, 41.0, 41.0], sat: 1.55, fan: -24.0 }
+    Look { name: "Media player", hues: [214.0, 214.0, 214.0, 214.0], sat: 1.8, fan: 112.0 }
+    Look { name: "Tier shift", hues: [203.0, 168.0, 276.0, 330.0], sat: 1.5, fan: 55.0 }
+    Look { name: "Rainbow", hues: [0.0, 0.0, 0.0, 0.0], sat: 1.45, fan: 80.0 }
+    Look { name: "Mono", hues: [150.0, 150.0, 150.0, 150.0], sat: 0.0, fan: 0.0 }
+]
+const RAINBOW: u64 = 8
+pub const FIRST_LOOK: u64 = 6
+pub fn look_name(i: u64) -> str { LOOK[i].name.clone() }
+
+/// Ring dark, ring bright, dot light, dot accent and dot rim for each speed tier.
+const ZONES: [[f64; 15]; 4] = [
+    [24.0, 60.0, 45.0, 35.0, 80.0, 60.0, 196.0, 226.0, 207.0, 92.0, 150.0, 117.0, 9.0, 27.0, 19.0]
+    [25.0, 72.0, 54.0, 40.0, 98.0, 73.0, 200.0, 230.0, 211.0, 97.0, 161.0, 124.0, 9.0, 29.0, 20.0]
+    [26.0, 76.0, 58.0, 41.0, 103.0, 77.0, 204.0, 233.0, 215.0, 102.0, 170.0, 131.0, 9.0, 31.0, 22.0]
+    [26.0, 80.0, 61.0, 43.0, 108.0, 81.0, 210.0, 237.0, 220.0, 108.0, 180.0, 139.0, 9.0, 33.0, 23.0]
+]
+/// Background top and bottom, second accent, closing ring.
+const EXTRA: [f64; 12] = [32.0, 60.0, 47.0, 13.0, 29.0, 22.0, 92.0, 170.0, 130.0, 170.0, 215.0, 186.0]
+
+fn wrap(x: f64) -> f64 { x - (x / 360.0).floor() * 360.0 }
+
+fn tint(r: f64, g: f64, b: f64, hue: f64, sat: f64) -> [f64; 3] {
+    let hi = std.num.max(r, std.num.max(g, b)) / 255.0
+    let lo = std.num.min(r, std.num.min(g, b)) / 255.0
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    let h: f64 = 150.0
+    let s: f64 = 0.0
+    if d > 0.001 {
+        s = d / (1.0 - std.f64.abs(2.0 * l - 1.0))
+        let (x, y, z) = (r / 255.0, g / 255.0, b / 255.0)
+        h = 60.0 * if hi == x { wrap((y - z) / d * 60.0) / 60.0 } else if hi == y { (z - x) / d + 2.0 } else { (x - y) / d + 4.0 }
+    }
+    h = wrap(hue + h - 150.0)
+    s = std.num.min(0.85, s * sat)
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let x = c * (1.0 - std.f64.abs(h / 60.0 % 2.0 - 1.0))
+    let o = l - c / 2.0
+    let q: [f64; 3] = if h < 60.0 { [c, x, 0.0] } else if h < 120.0 { [x, c, 0.0] } else if h < 180.0 { [0.0, c, x] } else if h < 240.0 { [0.0, x, c] } else if h < 300.0 { [x, 0.0, c] } else { [c, 0.0, x] }
+    let out: [f64; 3] = [(q[0] + o) * 255.0, (q[1] + o) * 255.0, (q[2] + o) * 255.0]
+    let k = std.f64.pow((0.3 * r + 0.59 * g + 0.11 * b) / std.num.max(1.0, 0.3 * out[0] + 0.59 * out[1] + 0.11 * out[2]), 0.7)
+    [std.num.min(255.0, out[0] * k), std.num.min(255.0, out[1] * k), std.num.min(255.0, out[2] * k)]
+}
+
+/// All 27 colour numbers for a look at a speed tier. Rainbow also turns with time.
+pub fn tones(look: u64, tier: u64, now: f64) -> [f64; 27] {
+    let q = LOOK[look]
+    let hue = if look == RAINBOW { now / 55.0 % 360.0 } else { q.hues[tier] }
+    let out: [f64; 27] = [0.0; 27]
+    for i in 0..9u64 {
+        let c: [f64; 3] = if i < 5 { [ZONES[tier][i * 3], ZONES[tier][i * 3 + 1], ZONES[tier][i * 3 + 2]] } else { [EXTRA[i * 3 - 15], EXTRA[i * 3 - 14], EXTRA[i * 3 - 13]] }
+        let second = i == 7
+        let t = tint(c[0], c[1], c[2], hue + if second { q.fan } else { 0.0 }, q.sat * if second && look != 0 { 1.15 } else { 1.0 })
+        for j in 0..3u64 { out[i * 3 + j] = t[j] }
+    }
+    out
+}
+
+test "the media player look matches the colours recorded from the browser game" {
+    for z in 0..4u64 {
+        let t = tones(FIRST_LOOK, z, 0.0)
+        for i in 0..27u64 { assert std.f64.abs(t[i] - PALETTE[z][i]) < 0.11 }
+    }
+}

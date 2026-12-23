@@ -1,0 +1,10 @@
+/// The ring game. Every rule, chart, screen and draw call is here. The browser page only
+/// supplies a clock, touches, sound, storage and a GPU.
+Package {
+    name: "ring"
+    src: "."
+    entry: "ring.main"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["ring_*"] }
+}

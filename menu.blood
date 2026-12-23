@@ -1,0 +1,122 @@
+/// The song menu: pick a song, a pattern and a difficulty, then play.
+namespace ring
+
+/// Links the Creative Commons song licences ask for.
+const CREDITS: [(str, str, str); 3] = [
+    ("https://audius.co/CandyFlipRecords/michaelbm-chile-mx-frank-salassi-paris", "Paris (CC BY-ND)", "MichaelBM, Chile (MX) &amp; Frank Salassi")
+    ("https://audius.co/broeybeats/think-about-it", "Think About It (CC BY-NC-SA)", "Broey.")
+    ("https://audius.co/madjinbea/do-you-right-87980", "Do You Right (CC BY-ND)", "Madjin Bea")
+]
+
+fn App.menu_pattern(a: App) -> Option<u64> {
+    if a.pattern.is_empty() { return .None }
+    for i in 0..a.ed.patterns.len() { if a.ed.patterns[i].name == a.pattern && !a.ed.patterns[i].deleted { return .Some(i) } }
+    .None
+}
+
+/// Where a pattern starts in the chosen song: its own place, or that song's first drop.
+fn App.menu_start(a: App, i: u64) -> i64 {
+    let p = a.ed.patterns[i]
+    let song = a.track()
+    if p.song == song.id && p.start >= 0 { p.start } else { a.ed.start_in(song) }
+}
+
+pub fn App.menu_html(a: App) -> str {
+    let song = a.track()
+    let picked = a.menu_pattern()
+    let h = "<div id='v25'><div class='labTop'><a href='${esc(a.home)}'>← Menu</a><small>${esc(a.ed.sync)}</small></div><h1>Ring <i>in Blood</i></h1>"
+    h.push("<div class='v25Grid'><section class='v25Card'><h2>Song</h2><div class='v25List'>")
+    for i in 0..a.songs() {
+        let s = a.track_at(i)
+        h.push("<button data-v='song' data-i='${i}' class='${chosen(i == a.song)}'><b>${esc(s.name)}</b><small>${s.shown.round().to_i64()} BPM · ${clock(s.length)}</small></button>")
+    }
+    h.push("</div>${a.own_html()}</section><div class='v25Side'><section class='v25Card'><h2>Pattern</h2><div class='v25List'>")
+    h.push("<button data-v='pat' data-i='-1' class='${chosen(picked.is_none())}'><b>Lab chart</b><small>The whole song, like Play ${if a.active == 1 { "B" } else { "A" }} in the Lab</small></button>")
+    let order: Vec<u64> = []
+    for i in 0..a.ed.patterns.len() { if !a.ed.patterns[i].deleted { order.push(i) } }
+    order.sort_by({ x, y => a.ed.patterns[y].updated.cmp(a.ed.patterns[x].updated) })
+    for i in order {
+        let p = a.ed.patterns[i]
+        let made = if a.find_song(p.song) is .Some(k) { " · made for ${esc(a.track_at(k).name)}" } else { "" }
+        h.push("<button data-v='pat' data-i='${i}' class='${chosen(picked is .Some(q) && q == i)}'><b>${esc(p.name)}</b><small>${p.items.len()} moves · ${beats_in(p.items)} beats${made}</small></button>")
+    }
+    h.push("</div></section><section class='v25Card'><h2>Difficulty</h2><div class='row tabs'>")
+    let names: [str; 3] = ["Easy", "Medium", "Hard"]
+    for i in 0..3u64 { h.push("<button data-v='level' data-i='${i}' class='${chosen(i == a.level)}'>${names[i]}</button>") }
+    h.push("</div></section>")
+    if a.last is .Some(l) {
+        h.push("<section class='v25Card v25Result'><small>Last run · ${esc(l.name)} · ${if l.pattern.is_empty() { "Lab chart" } else { esc(l.pattern) }}${if l.reason == STOPPED { " · stopped" } else { "" }}</small>")
+        h.push("<div><span><b>${commas(l.score)}</b>points</span><span><b>${l.best}</b>best streak</span><span><b>${l.misses}</b>misses</span></div></section>")
+    }
+    h.push(button("open", "◎  Mechanics Lab · tune it and build sequences", "chOpen"))
+    h.push(button("practice", "Mechanics · try each move on its own", ""))
+    h.push(button("board", "🏆  Scoreboard", ""))
+    h.push("<label>Colours<select id='lookSel' data-setting='0'>")
+    for i in 0..LOOKS { h.push(option("${i}", look_name(i), i == a.stage.look)) }
+    h.push("</select></label><details><summary>Watch a player</summary><p>They play the chosen song by the same rules as you. Tap the ring to stop.</p><div class='row'>")
+    for i in 0..3u64 { h.push("<button data-v='watch' data-i='${i}'>${skill_name(i)}</button>") }
+    h.push("</div></details>")
+    h.push("<details id='credits'><summary>Song credits</summary><ul>")
+    for c in CREDITS { h.push("<li><a href='${c.0}' target='_blank' rel='noopener'>${c.1}</a> by ${c.2}</li>") }
+    h.push("</ul></details></div></div><p id='labMessage' role='status'>${a.message}</p><div id='dock'><small id='labStatus'>${esc(song.name)} · ")
+    if picked is .Some(i) {
+        let p = a.ed.patterns[i]
+        h.push("${esc(p.name)} · ${clock(beats_in(p.items).to_f64() * song.beat())} from ${clock(song.time(a.menu_start(i)))}")
+    } else {
+        h.push("Lab chart · ${clock(song.length)}")
+    }
+    h.push("</small><button id='labPlay' data-v='play' class='primary'>▶  Play</button></div></div>")
+    h
+}
+
+pub fn App.choose(mut a: App, e: Event2) {
+    a.message = ""
+    match e.act {
+        "song" => {
+            a.song = a.pick_song(e.i)
+            a.last = .None
+        }
+        "pat" => {
+            a.pattern = ""
+            if e.i >= 0 && e.i.to_u64() < a.ed.patterns.len() {
+                let p = a.ed.patterns[e.i.to_u64()]
+                a.pattern = p.name.clone()
+                if a.find_song(p.song) is .Some(k) { a.song = k }
+            }
+        }
+        "level" => a.level = std.num.clamp(e.i, 0, 2).to_u64()
+        "watch" => {
+            a.bot = .Some(Bot { skill: std.num.clamp(e.i, 0, 2).to_u64(), dice: Dice { state: a.stage.dice.state } })
+            a.play_menu()
+            return
+        }
+        "play" => {
+            a.play_menu()
+            return
+        }
+        _ => return
+    }
+    a.save_menu()
+    a.show(true)
+}
+
+fn App.play_menu(mut a: App) {
+    let .Some(i) = a.menu_pattern() else {
+        a.play(Plan { level: a.level })
+        return
+    }
+    let song = a.track()
+    let start = std.num.clamp(a.menu_start(i), 0, song.beats() * 2 - 2)
+    let items = a.ed.patterns[i].items.clone()
+    let last = std.num.min(song.beats() * 2 - 2, start + 2 * (beats_in(items) - 1))
+    if items.is_empty() { return }
+    a.play(Plan { moves: move items, start, excerpt: .Some((start, last)), level: a.level, pattern: a.pattern.clone() })
+}
+
+pub fn App.save_menu(mut a: App) {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"song\":\"${a.track().id}\",\"pattern\":")
+    quote(mut o, a.pattern)
+    o.push_str(",\"level\":${a.level}}")
+    a.tell(["store", "menu", text_of(o)])
+}

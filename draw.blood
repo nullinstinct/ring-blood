@@ -1,0 +1,505 @@
+/// Everything on screen during play. Blood works out what to draw and where; the GPU only fills shapes.
+/// A frame is one block of numbers for the ring and background, then a flat list of shapes, 12 numbers each:
+/// x, y, four shape numbers, kind, glow (1 adds light), red, green, blue, alpha.
+namespace ring
+
+pub const STRIDE: u64 = 12
+pub const SCENE: u64 = 88
+
+const GLOW: f32 = 0.0 // radius
+const DISC: f32 = 1.0 // radius x, radius y
+const RING: f32 = 2.0 // radius, width
+const ARC: f32 = 3.0 // radius, width, start angle, sweep
+const LINE: f32 = 4.0 // to x, to y, width
+const BALL: f32 = 5.0 // radius, lit from the upper left
+const HALO: f32 = 6.0 // radius, softness
+
+@derive(Copy)
+pub struct Ink { r: f64, g: f64, b: f64 }
+const WHITE: Ink = Ink { r: 255.0, g: 255.0, b: 255.0 }
+const PINK: Ink = Ink { r: 255.0, g: 66.0, b: 159.0 }
+const PINK_DOT: Ink = Ink { r: 255.0, g: 54.0, b: 156.0 }
+const PINK_TRAIL: Ink = Ink { r: 255.0, g: 122.0, b: 184.0 }
+const GOLD: Ink = Ink { r: 255.0, g: 206.0, b: 104.0 }
+const GOLD_DOT: Ink = Ink { r: 255.0, g: 192.0, b: 71.0 }
+const FLARE: Ink = Ink { r: 255.0, g: 190.0, b: 66.0 }
+const MINT: Ink = Ink { r: 120.0, g: 255.0, b: 227.0 }
+const ICE: Ink = Ink { r: 188.0, g: 250.0, b: 255.0 }
+const WARM: Ink = Ink { r: 255.0, g: 186.0, b: 104.0 }
+const PERFECT: Ink = Ink { r: 255.0, g: 212.0, b: 92.0 }
+const HURT: Ink = Ink { r: 255.0, g: 92.0, b: 120.0 }
+const CUP: Ink = Ink { r: 5.0, g: 9.0, b: 22.0 }
+const DARK: Ink = Ink { r: 9.0, g: 9.0, b: 18.0 }
+
+fn Ink.lit(c: Ink, k: f64) -> Ink { Ink { r: c.r * (1.0 - k) + 255.0 * k, g: c.g * (1.0 - k) + 255.0 * k, b: c.b * (1.0 - k) + 255.0 * k } }
+fn Ink.dim(c: Ink, k: f64) -> Ink { Ink { r: c.r * k, g: c.g * k, b: c.b * k } }
+
+pub struct Sheet { data: Vec<f32> = [] }
+
+fn Sheet.put(mut o: Sheet, kind: f32, glow: bool, p: (f64, f64), a: f64, b: f64, c: f64, d: f64, ink: Ink, alpha: f64) {
+    if alpha <= 0.003 { return }
+    o.data.push(p.0.to_f32())
+    o.data.push(p.1.to_f32())
+    o.data.push(a.to_f32())
+    o.data.push(b.to_f32())
+    o.data.push(c.to_f32())
+    o.data.push(d.to_f32())
+    o.data.push(kind)
+    o.data.push(if glow { 1.0 } else { 0.0 })
+    o.data.push((ink.r / 255.0).to_f32())
+    o.data.push((ink.g / 255.0).to_f32())
+    o.data.push((ink.b / 255.0).to_f32())
+    o.data.push(std.num.min(alpha, 1.0).to_f32())
+}
+fn Sheet.glow(mut o: Sheet, p: (f64, f64), r: f64, ink: Ink, alpha: f64) { o.put(GLOW, true, p, r, 0.0, 0.0, 0.0, ink, alpha) }
+fn Sheet.disc(mut o: Sheet, p: (f64, f64), r: f64, ink: Ink, alpha: f64) { o.put(DISC, false, p, r, r, 0.0, 0.0, ink, alpha) }
+fn Sheet.ball(mut o: Sheet, p: (f64, f64), r: f64, ink: Ink, alpha: f64) { o.put(BALL, false, p, r, 0.0, 0.0, 0.0, ink, alpha) }
+fn Sheet.ring(mut o: Sheet, p: (f64, f64), r: f64, width: f64, ink: Ink, alpha: f64) { o.put(RING, false, p, r, width, 0.0, 0.0, ink, alpha) }
+fn Sheet.arc(mut o: Sheet, p: (f64, f64), r: f64, width: f64, start: f64, sweep: f64, ink: Ink, alpha: f64) { o.put(ARC, false, p, r, width, start, sweep, ink, alpha) }
+fn Sheet.line(mut o: Sheet, a: (f64, f64), b: (f64, f64), width: f64, ink: Ink, alpha: f64) { o.put(LINE, false, a, b.0, b.1, width, 0.0, ink, alpha) }
+fn Sheet.arrow(mut o: Sheet, a: (f64, f64), b: (f64, f64), bright: bool) {
+    let u = std.f64.atan2(b.1 - a.1, b.0 - a.0)
+    let tip = mix(a, b, 0.62)
+    o.line(a, b, if bright { 4.0 } else { 2.0 }, MINT, if bright { 1.0 } else { 0.33 })
+    for d in [-0.65f64, 0.65] {
+        o.line(tip, (tip.0 - 15.0 * std.f64.cos(u + d), tip.1 - 15.0 * std.f64.sin(u + d)), 4.0, if bright { WHITE } else { MINT }, if bright { 1.0 } else { 0.6 })
+    }
+}
+
+fn ease(v: f64, to: f64, dt: f64, ms: f64) -> f64 { v + (to - v) * (1.0 - std.f64.exp(0.0 - dt / ms)) }
+fn out3(t: f64) -> f64 {
+    let u = 1.0 - t
+    1.0 - u * u * u
+}
+fn fract(x: f64) -> f64 { x - x.floor() }
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+fn since(now: f64, at: f64, ms: f64) -> f64 { std.f64.exp((at - now) / ms) }
+fn Stage.colour(s: Stage, i: u64) -> Ink { Ink { r: s.pal[i * 3], g: s.pal[i * 3 + 1], b: s.pal[i * 3 + 2] } }
+
+/// Song loudness per band, from the browser's 512 frequency bytes.
+fn Stage.listen(mut s: Stage, now: f64, dt: f64, sound: [u8]) {
+    let t = now / 1000.0
+    for i in 0..64u64 {
+        let f = i.to_f64()
+        let lo = (1.5 * std.f64.pow(2.0, f / 64.0 * 7.6)).floor().to_u64()
+        let hi = std.num.max(lo + 1, (1.5 * std.f64.pow(2.0, (f + 1.0) / 64.0 * 7.6)).floor().to_u64())
+        let m: u8 = 0
+        for j in lo..std.num.min(hi, sound.len()) { m = std.num.max(m, sound[j]) }
+        let idle = 0.05 + 0.035 * std.f64.sin(f * 0.35 + t * 1.7) + 0.02 * std.f64.sin(f * 0.9 - t * 2.3)
+        let v = m.to_f64() / 255.0
+        let want = std.num.max(idle, v * v.sqrt() * (0.8 + f / 64.0 * 0.5))
+        s.bars[i] = if want > s.bars[i] { want } else { ease(s.bars[i], want, dt, 110.0) }
+    }
+}
+
+/// Fill the numbers the ring and background shader reads.
+fn Stage.scene(mut s: Stage, r: Run, now: f64, dt: f64, mut out: [f32]) {
+    let k = r.streak.to_f64()
+    let pulse = since(now, s.hit_at, 150.0)
+    let top = std.num.min(1.0, r.top / 900.0)
+    let want = tones(s.look, r.tier.to_u64(), now)
+    for i in 0..27u64 { s.pal[i] = ease(s.pal[i], want[i], dt, 200.0) }
+    s.show = ease(s.show, 1.0, dt, 90.0)
+    s.zone = ease(s.zone, r.tier.to_f64(), dt, 110.0)
+    s.aura = ease(s.aura, k, dt, if k < s.aura { 170.0 } else { 260.0 })
+    s.grow = ease(s.grow, 1.0 - std.f64.exp(0.0 - k / 80.0), dt, 300.0)
+    let beat = (r.clk - r.song.lead) / r.beat()
+    let first = (beat.floor() / 4.0).floor() * 4.0 == beat.floor()
+    let drive = 0.25 * r.heat + 0.75 * s.grow
+    let thump = std.f64.exp(0.0 - fract(beat) * if first { 2.6 } else { 4.0 }) * if first { 1.5 } else { 0.75 }
+    let shake = std.num.max(0.0, 1.0 - (now - s.shake_at) / 260.0)
+    let amp = 9.0 * s.shake * shake * shake * std.num.max(1.0, s.r / 140.0) * if s.calm { 0.2 } else { 1.0 }
+    let t = now / 1000.0
+    let one: [f64; 24] = [
+        s.w, s.h, s.x, s.y, s.kx * s.r, s.ky * s.r, (s.dice.next() * 2.0 - 1.0) * amp, (s.dice.next() * 2.0 - 1.0) * amp
+        s.r, t % 1000.0, r.heat, top, s.show, s.zone, pulse, s.shake * shake
+        s.size, unit((now - s.hit_at) / 420.0), drive, s.aura, s.grow, thump, if s.calm { 0.3 } else { 1.0 }, dt
+    ]
+    for i in 0..24u64 { out[i] = one[i].to_f32() }
+    // Ring dark, ring bright, light, accent, second accent, background top and bottom.
+    let order: [u64; 7] = [0, 1, 2, 3, 7, 5, 6]
+    for i in 0..7u64 { for j in 0..3u64 { out[24 + i * 3 + j] = (s.pal[order[i] * 3 + j] / 255.0).to_f32() } }
+    for i in 0..8u64 {
+        let live = i < s.waves.len()
+        out[48 + i * 4] = if live { s.waves[i].x.to_f32() } else { 0.0 }
+        out[49 + i * 4] = if live { s.waves[i].y.to_f32() } else { 0.0 }
+        out[50 + i * 4] = if live { ((now - s.waves[i].at) / 1000.0).to_f32() } else { 9.0 }
+        out[51 + i * 4] = if live { s.waves[i].k.to_f32() } else { 0.0 }
+    }
+    let bars: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 { bars[i] = s.bars[i].to_f32() }
+    s.swarm.step((std.num.min(dt, 34.0) / 1000.0 * if s.calm { 0.35 } else { 1.0 }).to_f32(), (t % 1000.0).to_f32(), drive.to_f32(), bars)
+}
+
+// ---------- The light that draws each closing line ----------
+
+fn Light.done(q: Light, now: f64) -> f64 { unit((now - q.at - q.hop - q.wait) / std.num.max(1.0, q.end - q.at - q.hop - q.wait)) }
+
+fn Light.at_time(q: Light, t: f64, calm: bool) -> (f64, f64) {
+    let a = q.a0 + q.turn * q.done(t) * std.f64.TAU
+    let x = q.p.0 + std.f64.cos(a) * q.radius
+    let y = q.p.1 + std.f64.sin(a) * q.radius
+    let h = (t - q.at) / q.hop
+    if h >= 1.0 { return (x, y) }
+    let u = 1.0 - std.num.max(0.0, h)
+    let e = 1.0 - u * u
+    let dx = x - q.from.0
+    let dy = y - q.from.1
+    let b = std.f64.sin(std.f64.PI * e) * 0.2 * q.turn
+    (q.from.0 + dx * e - dy * b, q.from.1 + dy * e + dx * b)
+}
+
+/// A soft flash when the light lands, a stronger one when the line closes, then a low glow while it waits.
+fn Light.glow(q: Light, now: f64) -> f64 {
+    let landed = now - q.at - q.hop
+    let closed = now - q.end
+    let fade = std.num.max(0.0, if landed < 0.0 || landed > 240.0 { 0.0 } else { 0.45 * (1.0 - landed / 240.0) * (1.0 - landed / 240.0) })
+    if closed < 0.0 { return fade }
+    let flash = if closed > 200.0 { 0.0 } else { (1.0 - closed / 200.0) * (1.0 - closed / 200.0) }
+    std.num.max(fade, std.num.max(flash, 0.4 * std.num.max(0.0, 1.0 - std.num.max(0.0, closed - 140.0) / 120.0)))
+}
+
+/// Send the lights on to the next beat once this one is taken, or has clearly passed.
+fn Stage.lead_on(mut s: Stage, r: Run, now: f64) {
+    let here = if s.lights.is_empty() { -1i64 } else { s.lights[0].group }
+    let open: Option<Dot> = .None
+    let next: Option<Dot> = .None
+    let later: Option<Dot> = .None
+    for d in r.dots {
+        if d.group == here && d.early == 0.0 && open.is_none() { open = .Some(d) }
+        if d.group != here && later.is_none() && (open is .Some(o) && d.due() > o.due()) { later = .Some(d) }
+        if d.group != here && d.age < d.ap && d.early == 0.0 && next.is_none() { next = .Some(d) }
+    }
+    if open is .Some(o) {
+        let gap = if later is .Some(l) { l.due() - o.due() } else { 600.0 }
+        if 0.0 - o.due() < std.num.min(r.window, std.num.max(30.0, (gap - 330.0) * 0.6)) { return }
+    }
+    if r.dots.is_empty() && !s.lights.is_empty() && now - s.lights[0].end > 400.0 { s.lights.clear() }
+    let .Some(c) = next else { return }
+    let from: Vec<(f64, f64)> = []
+    for q in s.lights {
+        let p = q.at_time(now, s.calm)
+        if from.len() == 1 && gap(from[0], p) < 8.0 { continue }
+        from.push(p)
+    }
+    if from.is_empty() { from.push((s.x, s.y)) }
+    let turn = if s.lights.is_empty() { 1.0 } else { 0.0 - s.lights[0].turn }
+    let mates: Vec<u8> = []
+    for d in r.dots { if d.group == c.group { mates.push(d.pad) } }
+    // Pair lights with circles so nothing crosses: with two of each, pick the shorter total.
+    let swap = mates.len() == 2 && from.len() == 2 && gap(from[0], s.pos(mates[1])) + gap(from[1], s.pos(mates[0])) < gap(from[0], s.pos(mates[0])) + gap(from[1], s.pos(mates[1]))
+    let left = c.due()
+    let hop = std.num.max(35.0, std.num.min(170.0, left * 0.22))
+    let lights: Vec<Light> = []
+    for i in 0..std.num.max(mates.len(), from.len()) {
+        let pad = mates[std.num.min(i, mates.len() - 1)]
+        let f = from[std.num.min(if swap { 1 - i } else { i }, from.len() - 1)]
+        let p = s.pos(pad)
+        lights.push(Light {
+            group: c.group, pad, p, from: f, at: now, hop, end: now + left, turn, radius: DOT * s.r
+            wait: if c.line > 0.0 { std.num.max(0.0, left - hop - c.line) } else { 0.0 }
+            a0: std.f64.atan2(f.1 - p.1, f.0 - p.0) + turn * 0.6
+        })
+    }
+    s.lights = move lights
+}
+
+/// How full a dot is. It meets the rim exactly on the beat.
+fn Dot.filled(d: Dot) -> f64 {
+    if d.fill > 0.0 { return 0.04 + 0.96 * unit(1.0 - (d.ap - d.age) / d.fill) }
+    let opens = std.num.max(1.0, d.ap)
+    let from = std.num.min(d.from, opens - 1.0)
+    if d.age < from { return 0.04 + 0.14 * (d.age / from) * (d.age / from) }
+    let base = if from > 0.0 { 0.18 } else { 0.04 }
+    base + (1.0 - base) * std.num.min(1.0, (d.age - from) / (opens - from))
+}
+
+const FADE: [f64; 4] = [1.0, 0.7, 0.42, 0.28]
+const SHADE: [f64; 4] = [1.0, 0.5, 0.34, 0.24]
+fn step_mix(v: [f64; 4], turn: f64) -> f64 {
+    let j = std.num.min(2, std.num.max(0.0, turn).floor().to_u64())
+    v[j] + (v[j + 1] - v[j]) * std.num.min(1.0, turn - j.to_f64())
+}
+
+fn Run.ready(r: Run, d: Dot) -> bool { d.early == 0.0 && d.age >= d.ap && d.age - d.ap <= r.window }
+
+/// Move each circle's fade, size and cover along by one frame.
+fn Run.settle_dots(mut r: Run, s: Stage, dt: f64) {
+    let rapid = false
+    for i in 1..std.num.min(7u64, r.dots.len()) {
+        if r.dots[i].group != r.dots[i - 1].group && r.dots[i].due() - r.dots[i - 1].due() < std.num.max(390.0, r.beat() * 750.0) { rapid = true }
+    }
+    for i in 0..std.num.min(7u64, r.dots.len()) {
+        let d = r.dots[i]
+        let ahead: f64 = 0.0
+        let covered = false
+        for j in 0..i {
+            let o = r.dots[j]
+            if o.group != d.group && o.age - o.ap <= r.window && (j == 0 || r.dots[j - 1].group != o.group) { ahead += 1.0 }
+            if o.pad == d.pad || gap(s.pos(o.pad), s.pos(d.pad)) < DOT * s.r * 2.05 { covered = true }
+        }
+        let turn = if d.turn < 0.0 { ahead } else { d.turn + (ahead - d.turn) * (1.0 - std.f64.exp((d.seen - r.now) / if rapid { 28.0 } else { 45.0 })) }
+        r.dots[i].turn = turn
+        r.dots[i].seen = r.now
+        let in_window = std.f64.abs(d.age - d.ap) <= r.window && d.early == 0.0
+        let near = unit(1.0 - if in_window { 0.0 } else { turn })
+        let gone = unit((d.age - d.ap - r.window) / std.num.max(1.0, d.life - d.ap - r.window))
+        let grown = if s.calm { 1.0 } else { 0.55 + 0.45 * out3(std.num.min(1.0, d.age / 130.0)) }
+        r.dots[i].radius = DOT * s.r * (0.84 + 0.16 * near) * (1.0 - 0.5 * gone) * grown
+        r.dots[i].shown = if covered { 0.0 } else { std.num.min(1.0, d.shown + dt / 110.0) }
+    }
+}
+
+fn Sheet.dot(mut o: Sheet, s: Stage, r: Run, d: Dot, u: f64) {
+    if d.shown <= 0.0 { return }
+    let p = s.pos(d.pad)
+    let in_window = std.f64.abs(d.age - d.ap) <= r.window && d.early == 0.0
+    let turn = if in_window { 0.0 } else { d.turn }
+    let gone = unit((d.age - d.ap - r.window) / std.num.max(1.0, d.life - d.ap - r.window))
+    let alpha = step_mix(FADE, turn) * (1.0 - 0.85 * gone) * d.shown
+    let perfect = r.ready(d)
+    let due = d.early != 0.0 && d.age >= d.ap - r.window
+    let tone = if d.early != 0.0 { if due { Ink { r: 255.0, g: 135.0, b: 151.0 } } else { Ink { r: 138.0, g: 74.0, b: 96.0 } } } else { WARM.dim(step_mix(SHADE, std.num.min(1.0, turn) * 0.35)) }
+    let size = d.radius
+    o.disc(p, size + 3.0 * u, CUP, 0.88 * alpha)
+    if perfect { o.glow(p, size * 1.7, tone, 0.5 * alpha) }
+    o.ball(p, size * d.filled(), if d.kind == CATCH { GOLD_DOT } else if d.kind == THROW { PINK_DOT } else if d.kind >= SLIDE_ON { CYAN } else if perfect { tone.lit(0.38) } else { tone }, alpha)
+    if perfect || due {
+        o.ring(p, size, 10.5 * u, DARK, 0.6 * alpha)
+        o.ring(p, size, 5.0 * u, tone.lit(0.8), alpha)
+    } else {
+        o.ring(p, size, 1.6 * u, tone, 0.5 * alpha)
+    }
+    for q in s.lights {
+        if q.group != d.group || q.pad != d.pad || d.early != 0.0 { continue }
+        let g = q.glow(r.now)
+        if g > 0.01 {
+            o.disc(p, size, tone.lit(0.55), 0.4 * g * alpha)
+            o.ring(p, size + 3.0 * u, 7.0 * u, tone.lit(0.5), 0.55 * g * alpha)
+        }
+        let f = q.done(r.now)
+        if !perfect && !due && f > 0.0 {
+            o.arc(p, size, 8.5 * u, q.a0, q.turn * f * std.f64.TAU, DARK, 0.5 * alpha)
+            o.arc(p, size, 4.5 * u, q.a0, q.turn * f * std.f64.TAU, tone.lit(0.6), alpha)
+        }
+        return
+    }
+}
+
+/// Sparks thrown out by a perfect hit: short streaks that fly, slow and thin out. The same hit always breaks the same way.
+fn Sheet.chunks(mut o: Sheet, p: (f64, f64), r: f64, ms: f64) {
+    if ms >= 380.0 { return }
+    let t = ms / 380.0
+    let seed = std.f64.sin(p.0 * 0.13 + p.1 * 0.071) * 17.0
+    for i in 0..16u64 {
+        let f = i.to_f64()
+        let rand = fract(std.f64.sin(f * 91.71 + seed) * 43758.5453)
+        let a = f * 2.39996 + seed * 0.2 + rand * 0.65
+        let reach = r * (1.1 + rand * 2.1)
+        let head = r * 0.55 + reach * out3(t)
+        let tail = r * 0.55 + reach * out3(std.num.max(0.0, t - 0.13 - 0.08 * rand))
+        let from = (p.0 + std.f64.cos(a) * tail, p.1 + std.f64.sin(a) * tail)
+        let to = (p.0 + std.f64.cos(a) * head, p.1 + std.f64.sin(a) * head)
+        let ink = if i % 4 == 0 { WHITE } else { PERFECT }
+        o.put(LINE, true, from, to.0, to.1, r * (0.035 + 0.04 * rand) * (1.0 - t), 0.0, ink, (1.0 - t) * (0.55 + 0.45 * rand))
+        if i % 4 == 0 { o.glow(to, r * 0.22, PERFECT, 0.7 * (1.0 - t) * (1.0 - t)) }
+    }
+}
+
+/// The ball in flight, the held ball, and the gold spark that shows where to go next. Returns the hint under the ring.
+fn Sheet.grip(mut o: Sheet, s: Stage, r: Run) -> str {
+    let cue = "Tap"
+    if r.held.is_none() && r.flight.is_none() && !r.dots.is_empty() {
+        let q = r.dots[0]
+        if q.paired { cue = "Tap both" }
+        if q.kind == THROW && q.due() < 620.0 {
+            let a = s.pos(q.pad)
+            cue = "Pink · Catch & flick"
+            o.arrow(a, s.pos(r.chart[(q.slot / 2 + 1).to_u64()].a), false)
+            o.ring(a, s.r * 0.32, 4.0, PINK, 1.0)
+        }
+    }
+    if r.guide is .Some(g) {
+        let u = unit((r.clk - g.start) / (r.time(g.to) - g.start))
+        let e = r.chart[g.to]
+        cue = if e.both() { "Tap both" } else { "Tap next" }
+        for k in 0..2u64 {
+            if k == 1 && !e.both() { continue }
+            let b = s.pos(if k == 0 { e.a } else { e.b })
+            o.ring(g.from, s.r * (0.23 + 0.26 * u), 4.0, GOLD, 1.0 - u)
+            if s.calm { continue }
+            for j in 0..14u64 {
+                let i = 14.0 - j.to_f64()
+                o.line(s.lob(g.from, b, std.num.max(0.0, u - i * 0.03)), s.lob(g.from, b, std.num.max(0.0, u - (i - 1.0) * 0.03)), 16.0 - i, FLARE, (15.0 - i) / 15.0)
+            }
+            let head = s.lob(g.from, b, u)
+            o.glow(head, 30.0, FLARE, 0.8)
+            o.disc(head, 12.0, FLARE, 1.0)
+            o.disc(head, 8.0, WHITE, 1.0)
+        }
+    }
+    if r.held is .Some(h) {
+        let a = s.pos(h.pad)
+        let b = r.goal(s, h)
+        cue = "Flick & lift"
+        o.arrow(a, b, true)
+        o.disc(b, 5.0, MINT, 1.0)
+        let pulled = gap(h.start, h.point)
+        let k = std.num.min(1.0, s.r * 0.32 / std.num.max(pulled, 1.0))
+        let ball = (a.0 + (h.point.0 - h.start.0) * k, a.1 + (h.point.1 - h.start.1) * k)
+        o.line(a, ball, 5.0, MINT, 1.0)
+        o.disc(ball, s.r * 0.16, PINK, 1.0)
+        o.disc(ball, s.r * 0.095, WHITE, 1.0)
+        let toss = std.num.min(r.beat(), (r.time(h.event + 1) - r.time(h.event)) * 0.51)
+        let charge = unit((r.clk - r.time(h.event)) / std.num.max(0.001, r.time(h.event + 1) - toss - r.time(h.event)))
+        if charge > 0.0 { o.arc(a, s.r * 0.29, 4.0, 0.0 - std.f64.PI / 2.0, std.f64.TAU * charge, MINT, 1.0) }
+    } else if r.flight is .Some(f) {
+        let last = r.chart[f.to].kind == CATCH
+        cue = if last { "Catch & release" } else { "Catch & flick" }
+        let t = unit((r.clk - f.start) / std.num.max(0.00001, r.time(f.to) - f.start))
+        let b = s.pos(r.chart[f.to].a)
+        let tint = if last { GOLD } else { ICE }
+        if !s.calm {
+            for j in 0..14u64 {
+                let i = 14.0 - j.to_f64()
+                o.line(mix(f.from, b, std.num.max(0.0, t - i * 0.035)), mix(f.from, b, std.num.max(0.0, t - (i - 1.0) * 0.035)), 16.0 - i, PINK_TRAIL, (15.0 - i) / 15.0)
+            }
+        }
+        let ball = mix(f.from, b, t)
+        o.line(f.from, ball, 3.0, tint, 1.0)
+        o.glow(ball, 34.0, PINK_TRAIL, 0.7)
+        o.disc(ball, 14.0, tint, 1.0)
+        o.disc(ball, 11.0, WHITE, 1.0)
+        if last { o.ring(b, s.r * 0.32, 4.0, tint, 1.0) }
+    }
+    cue
+}
+
+/// A small arc through the air, so the spark never looks like it slides.
+fn Stage.lob(s: Stage, a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
+    let p = mix(a, b, t)
+    (p.0, p.1 - std.f64.sin(std.f64.PI * t) * s.r * 0.18)
+}
+
+/// Draw one frame of a run. Returns the hint shown under the ring.
+pub fn paint(mut s: Stage, mut r: Run, sound: [u8], mut scene: [f32], mut o: Sheet) -> str {
+    let now = r.now
+    let dt = std.num.min(50.0, now - s.seen)
+    s.seen = now
+    let u = s.r / 140.0
+    s.spring(dt, r.power())
+    s.listen(now, dt, sound)
+    s.scene(r, now, dt, mut scene)
+    r.settle_dots(s, dt)
+    s.lead_on(r, now)
+    for q in mut s.lights { for d in r.dots { if d.group == q.group && d.pad == q.pad && d.radius > 0.0 { q.radius = d.radius } } }
+    o.data.clear()
+    let light = s.colour(2)
+    let accent = s.colour(3)
+    let centre = (s.x + s.kx * s.r, s.y + s.ky * s.r)
+    // Speed tier: four pips when it changes, a dim wash when it drops.
+    let changed = now - s.zone_at
+    if changed < 420.0 && !s.zone_up { o.ring(centre, s.r, s.r * 0.58, Ink { r: 8.0, g: 20.0, b: 14.0 }, 0.45 * (1.0 - changed / 420.0)) }
+    if changed < 900.0 {
+        let fade = if changed < 120.0 { changed / 120.0 } else if changed > 650.0 { 1.0 - (changed - 650.0) / 250.0 } else { 1.0 }
+        for i in 0..4u64 {
+            let on = i <= r.tier.to_u64()
+            o.disc((s.x + (i.to_f64() - 1.5) * s.r * 0.15, s.y), s.r * if on { 0.052 } else { 0.03 }, light, fade * if on { 1.0 } else { 0.45 })
+        }
+    }
+    for p in 0..7u8 { o.ring(s.pos(p), DOT * s.r, 1.0 * u, light, 0.2) }
+    for i in 1..r.dots.len() {
+        let a = r.dots[i - 1]
+        let b = r.dots[i]
+        if a.group != b.group || a.age > a.ap { continue }
+        let from = s.pos(a.pad)
+        let to = s.pos(b.pad)
+        let k = DOT * s.r / std.num.max(1.0, gap(from, to))
+        if k < 0.5 {
+            let on = unit(1.0 - std.num.max(0.0, a.due()) / LEAD)
+            o.line(mix(from, to, k + 0.02), mix(to, from, k + 0.02), 2.0 * u, WARM.lit(0.5), 0.15 + 0.7 * on)
+        }
+    }
+    // Marks where circles were hit or lost.
+    s.marks.retain({ m => now - m.at < if m.hit && !m.snap { 170.0 } else { 300.0 } })
+    for m in s.marks {
+        let p = s.pos(m.pad)
+        let t = (now - m.at) / 300.0
+        if !m.hit { o.ring(p, DOT * s.r * (1.0 - 0.35 * out3(t)), 2.0 * u, HURT, 0.7 * (1.0 - t) * (1.0 - t)) }
+        if !m.hit || m.snap { continue }
+        let q = (now - m.at) / 170.0
+        let size = if s.calm { 0.38 } else if q < 0.28 { 0.72 - 0.44 * out3(q / 0.28) } else { 0.28 + 0.17 * std.f64.sin(std.f64.PI * (q - 0.28) / 0.72) }
+        o.ball(p, m.radius * size, WARM, 0.9 * std.f64.pow(1.0 - q, 1.5))
+        o.ring(p, m.radius * (0.46 + 0.5 * out3(q)), 2.2 * u, WARM, 0.62 * (1.0 - q) * (1.0 - q))
+    }
+    s.pops.retain({ q => now - q.at < 420.0 })
+    for q in s.pops {
+        let p = s.pos(q.pad)
+        let ms = now - q.at
+        let t = ms / 420.0
+        o.glow(p, q.radius * if s.calm { 0.8 } else { 0.85 + 0.35 * out3(t) }, PERFECT, 0.48 * (1.0 - t) * (1.0 - t))
+        if ms < 145.0 && !s.calm { o.ball(p, q.radius * (0.53 - 0.38 * out3(ms / 145.0)), Ink { r: 255.0, g: 246.0, b: 220.0 }, std.f64.pow(1.0 - ms / 145.0, 1.2)) }
+    }
+    for q in s.lights {
+        for d in r.dots { if d.group == q.group && d.pad == q.pad && d.early == 0.0 { o.glow(q.p, q.radius * (1.9 + 1.1 * q.glow(now)), WARM, q.glow(now)) } }
+    }
+    let glide = o.glides(s, mut r)
+    // The first circle due is drawn last, on top.
+    let i = std.num.min(7u64, r.dots.len())
+    while i > 0 {
+        i -= 1
+        o.dot(s, r, r.dots[i], u)
+    }
+    if !s.calm { for q in s.pops { o.chunks(s.pos(q.pad), q.radius, now - q.at) } }
+    for q in s.lights {
+        let gone = unit(1.0 - std.num.max(0.0, now - q.end - 200.0) / 260.0)
+        // Close enough together that the soft dots melt into one line.
+        for j in 0..30u64 {
+            let f = 1.0 - j.to_f64() / 30.0
+            o.glow(q.at_time(std.num.max(q.at, now - j.to_f64() * 3.0), s.calm), (3.0 + 9.0 * f) * u, if j > 9 { accent } else { light }, 0.34 * f * f * gone)
+        }
+        let p = q.at_time(now, s.calm)
+        let held = 1.0 + 0.4 * unit((now - q.end) / 60.0)
+        o.glow(p, 17.0 * u * held, light, 0.75 * gone)
+        o.disc(p, 4.2 * u * held, WHITE, gone)
+    }
+    let flash = (now - s.flash_at) / s.flash_ms
+    if flash >= 0.0 && flash < 1.0 {
+        let e = out3(flash)
+        let k = e / 0.35
+        let size = if k < 1.0 { 1.0 - 0.12 * k } else { 0.88 + 0.16 * (e - 0.35) / 0.65 }
+        let alpha = s.flash_power * if k < 1.0 { 0.75 - 0.15 * k } else { 0.6 * (1.0 - (e - 0.35) / 0.65) }
+        o.put(HALO, true, (s.x, s.y), s.r * size, 16.0, 0.0, 0.0, Ink { r: 191.0, g: 230.0, b: 255.0 }, 0.6 * alpha)
+        o.ring((s.x, s.y), s.r * size - 2.5, 5.0, Ink { r: 242.0, g: 250.0, b: 255.0 }, alpha)
+    }
+    let cue = o.grip(s, r)
+    if glide.is_empty() { cue } else { glide }
+}
+
+test "a frame stays inside its buffers for a whole song" {
+    let song = SONGS[0]
+    let r = Run.begin(song, DEFAULT_TUNE, compose(song, DEFAULT_TUNE), 1, 0.0, .None, 0)
+    let s = Stage.fresh(7)
+    let o = Sheet {}
+    let scene: [f32; 88] = [0.0; 88]
+    let sound: [u8; 512] = [90; 512]
+    let now: f64 = 0.0
+    let most: u64 = 0
+    while r.ended == PLAYING {
+        now += 16.0
+        r.step(mut s, now, now / 1000.0)
+        while !r.dots.is_empty() && r.dots[0].due() <= 0.0 {
+            let p = s.pos(r.dots[0].pad)
+            r.touch(mut s, DOWN, 1, p, r.clk)
+            r.touch(mut s, UP, 1, mix(p, (s.x, s.y), 0.5), r.clk)
+        }
+        let _ = paint(mut s, mut r, sound, mut scene, mut o)
+        most = std.num.max(most, o.data.len() / STRIDE)
+        for v in o.data { assert v == v }
+        for v in scene { assert v == v }
+    }
+    assert r.streak > 100 && most > 60 && most < 1000
+}
