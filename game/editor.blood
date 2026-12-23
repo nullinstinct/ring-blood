@@ -19,7 +19,7 @@ const TAB_SONG: u8 = 2
 const TAB_LIBRARY: u8 = 3
 
 pub struct Editor {
-    seq: Vec<Move>, patterns: Vec<Pattern>, starts: Vec<(str, i64)> = [], start: i64 = 0
+    seq: Vec<Move>, patterns: Vec<Pattern> = [], starts: Vec<(str, i64)> = [], start: i64 = 0
     fill: f64 = 2.0, bars: f64 = 0.0, looping: bool = false, made: Made = Made {}
     sel: u64 = 0, field: u64 = 0, part: Option<(u64, u64)> = .None, tab: u8 = TAB_EDIT, page: u64 = 0, by_move: bool = false
     undo: Vec<Vec<Move>> = [], snap: Vec<Move> = [], msg: str = "", toast: Option<Toast> = .None
@@ -34,26 +34,11 @@ pub const KIND_COLOUR: [str; 9] = ["#ffd84a", "#5fe08a", "#ff5fa8", "#4fa8ff", "
 const FILLS: [f64; 7] = [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0]
 const LENGTHS: [f64; 7] = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
 
-fn seeds() -> Vec<Pattern> {
-    let dbl = Move.fresh(DOUBLE)
-    let cross = Move { a: TL, b: BR, ..dbl }
-    let grip = Move.fresh(GRIP)
-    let round = Move { n: 6, ..Move.fresh(CIRCLE) }
-    [
-        Pattern { name: "Slam", items: [dbl, grip, cross] }
-        Pattern { name: "Thumb Dance", items: [Move.fresh(SWEEP), Move.fresh(SWING), cross] }
-        Pattern { name: "Rebound", items: [grip, tap(C), grip.reversed()] }
-        Pattern { name: "Build Tension", items: [tap(C), Move.fresh(REST), Move.fresh(REST), dbl], note: "Hold is not built yet: two rests stand in." }
-        Pattern { name: "Around the World", items: [round, Move { a: TL, x: 0, ..round }, grip] }
-        Pattern { name: "Drop Hammer", items: [dbl, Move { a: BL, b: TR, ..dbl }, grip, cross], note: "Split is not built yet: a double stands in." }
-    ]
-}
-
 pub fn Editor.new() -> Editor {
     let dbl = Move.fresh(DOUBLE)
     let grip = Move.fresh(GRIP)
     let example: Vec<Move> = [tap(C), dbl, grip, Move { a: TL, b: BR, ..dbl }, tap(C), Move.fresh(CIRCLE), grip.reversed(), dbl, Move.fresh(REST)]
-    Editor { snap: example.clone(), seq: move example, patterns: seeds() }
+    Editor { snap: example.clone(), seq: move example }
 }
 
 pub fn read_pattern(c: std.json.Cursor) -> Option<Pattern> fails { std.json.Bad } {
@@ -98,6 +83,8 @@ pub fn Editor.merge(mut d: Editor, from: std.json.Cursor) fails { std.json.Bad }
     let list = from
     while list.next_elem()? is .Some(c) {
         let .Some(p) = read_pattern(c)? else { continue }
+        // The game used to come with patterns, all dated 1. A pattern someone saved has the time it was saved.
+        if p.updated <= 1 { continue }
         let at: Option<u64> = .None
         for i in 0..d.patterns.len() { if d.patterns[i].name == p.name { at = .Some(i) } }
         if at is .Some(i) {
@@ -106,6 +93,12 @@ pub fn Editor.merge(mut d: Editor, from: std.json.Cursor) fails { std.json.Bad }
             d.patterns.push(move p)
         }
     }
+}
+
+test "old saves lose the patterns the game came with and keep the player's own" {
+    let d = Editor.new()
+    d.read("{\"patterns\":[{\"name\":\"Thumb Dance\",\"items\":[],\"updated\":1},{\"name\":\"Mine\",\"items\":[],\"updated\":1700000000000}]}")?
+    assert d.patterns.len() == 1 && d.patterns[0].name == "Mine"
 }
 
 pub fn Editor.read(mut d: Editor, text: str) fails { std.json.Bad } {
@@ -1195,10 +1188,6 @@ pub fn App.reply(mut a: App, tag: str, c: std.json.Cursor) fails { std.json.Bad 
             got = true
         }
     } catch { std.json.Bad { .. } => {} }
-    if tag == "seed" {
-        a.sync_library()
-        return
-    }
     a.ed.waiting = false
     a.ed.sync = if got { if a.secure { "Library synced · all signed-in devices" } else { "Library synced · Mac and phone" } } else if status == 403 { if a.secure { "Sign in again to sync the library" } else { "Pair this phone on the playtime dashboard to sync" } } else { "Library on this device only" }
     if got { a.save_editor() }
