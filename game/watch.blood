@@ -1,0 +1,79 @@
+/// Players that play by themselves, through the same rules as you, mistakes included.
+namespace ring
+
+struct Skill { name: str, timing: f64, aim: f64, lapse: f64, flick: f64 }
+/// timing: usual error in ms. aim: how far off taps land, in ring radiuses. lapse: chance to miss a circle outright. flick: chance to throw a pink one.
+const SKILL: [Skill; 3] = [
+    Skill { name: "Noob", timing: 120.0, aim: 0.15, lapse: 0.09, flick: 0.35 }
+    Skill { name: "Average", timing: 45.0, aim: 0.138, lapse: 0.008, flick: 0.85 }
+    Skill { name: "Cracked", timing: 12.0, aim: 0.05, lapse: 0.0005, flick: 1.0 }
+]
+pub fn skill_name(i: u64) -> str { SKILL[i].name.clone() }
+
+/// What it means to do with one circle, decided once, when the circle first shows.
+@derive(Copy)
+struct Intent { group: i64, pad: u8, at: f64, x: f64, y: f64, skip: bool, flick: bool, done: bool = false }
+pub struct Bot { skill: u64, dice: Dice, plans: Vec<Intent> = [], lift: Option<(i64, f64, (f64, f64))> = .None, id: i64 = 1 }
+
+/// Roughly a normal spread of 1.
+fn Dice.bell(mut d: Dice) -> f64 { (d.next() + d.next() + d.next() + d.next() - 2.0) * 1.73 }
+
+pub fn Bot.play(mut b: Bot, mut r: Run, mut s: Stage) {
+    let q = SKILL[b.skill]
+    if b.lift is .Some(l) && r.now >= l.1 {
+        r.touch(mut s, UP, l.0, l.2, r.clk)
+        b.lift = .None
+    }
+    // Thumbs that stay down: push the slide along with the light, and let go of a hold on time.
+    for q in r.slides.clone() { r.touch(mut s, MOVED, q.id, q.way.point(s, unit(q.way.done(r.clk) + 0.04)), r.clk) }
+    if r.holding is .Some(h) && r.clk >= h.due { r.touch(mut s, UP, h.id, s.pos(h.pad), r.clk) }
+    for d in r.dots {
+        let known = false
+        for p in b.plans { if p.group == d.group && p.pad == d.pad { known = true } }
+        if known { continue }
+        let at = s.pos(d.pad)
+        b.plans.push(Intent {
+            group: d.group, pad: d.pad, at: b.dice.bell() * q.timing, x: at.0 + b.dice.bell() * q.aim * s.r, y: at.1 + b.dice.bell() * q.aim * s.r
+            skip: b.dice.next() < q.lapse, flick: b.dice.next() < q.flick
+        })
+    }
+    if b.plans.len() > 40 { b.plans = b.plans.slice(20, b.plans.len()) }
+    for i in 0..b.plans.len() {
+        let p = b.plans[i]
+        if p.done || p.skip { continue }
+        let due: Option<f64> = .None
+        for d in r.dots { if d.group == p.group && d.pad == p.pad { due = .Some(d.due()) } }
+        let .Some(left) = due else { continue }
+        if left > 0.0 - p.at { continue }
+        b.plans[i].done = true
+        b.id += 1
+        r.touch(mut s, DOWN, b.id, (p.x, p.y), r.clk)
+        let held = r.held is .Some(h) && h.id == b.id
+        let down = r.holding is .Some(h) && h.id == b.id
+        for q in r.slides { if q.id == b.id { down = true } }
+        if down { continue }
+        if held && p.flick && r.held is .Some(h) {
+            b.lift = .Some((b.id, r.now + 60.0, mix((p.x, p.y), r.goal(s, h), 0.6)))
+        } else { r.touch(mut s, UP, b.id, (p.x, p.y), r.clk) }
+    }
+}
+
+fn test_bot(skill: u64) -> Run {
+    let r = test_run(1)
+    let s = Stage.fresh(7)
+    let b = Bot { skill, dice: Dice { state: 5 } }
+    let now: f64 = 0.0
+    while now < 60000.0 && r.ended == PLAYING {
+        now += 8.0
+        r.step(mut s, now, now / 1000.0)
+        b.play(mut r, mut s)
+    }
+    r
+}
+test "better players score better" {
+    let noob = test_bot(0)
+    let fine = test_bot(1)
+    let best = test_bot(2)
+    assert noob.score > 0 && noob.score < fine.score && fine.score < best.score
+    assert noob.misses > 5 && best.misses <= 2 && best.catches > 5
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "home"
+    entry: "home.main"
+    caps: [.Fs, .Env, .Stdio]
+}

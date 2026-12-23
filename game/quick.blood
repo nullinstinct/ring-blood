@@ -1,0 +1,239 @@
+/// The Lab a phone opens to: a song, one Shuffle, Play, and how much of each move you want.
+/// It shares the editor's sequence, generator, library and play log. The full Lab is one tap away.
+namespace ring
+
+const QUICK_KINDS: [u8; 7] = [2, 1, 4, 3, 5, 6, 8]
+const QUICK_NAME: [str; 9] = ["Taps", "Doubles", "Grips", "Sweeps", "Circles", "Swings", "Snap-backs", "Rests", "Slides"]
+const QUICK_LEVEL: [str; 4] = ["Off", "Less", "Normal", "More"]
+
+struct Kept { song: str, seq: Vec<Move>, start: i64, made: Made, by: str }
+/// `made_by` is the mix the map now loaded was shuffled with, as digits.
+pub struct Quick { level: [i64; 9] = [2, 2, 2, 2, 2, 2, 2, 2, 0], land: bool = true, pace: bool = false, holds: bool = true, echoes: bool = true, made_by: str = "", library: bool = false, note: str = "", last: Option<Kept> = .None }
+
+fn Quick.digits(q: Quick) -> str {
+    let s = ""
+    for v in q.level { s.push("${v}") }
+    s
+}
+/// Doubles land as often as the mix the map was made with asks for.
+fn Quick.style(q: Quick) -> Style {
+    let d = std.bytes.of_str(q.made_by)
+    Style { land: if !q.land { -1 } else if d.len() == 9 { std.num.clamp(d[1].to_i64() - 48, 0, 3) } else { 2 }, pace: q.pace, holds: q.holds, echoes: q.echoes }
+}
+
+pub fn App.read_quick(mut a: App, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    for k in QUICK_KINDS { a.quick.level[k.to_u64()] = std.num.clamp(c.i64_or(KIND_ID[k.to_u64()], a.quick.level[k.to_u64()])?, 0, 3) }
+    a.quick.land = c.bool_or("landing", true)?
+    a.quick.holds = c.bool_or("holds", true)?
+    a.quick.echoes = c.bool_or("echoes", true)?
+    a.quick.pace = c.str_or("pace", "beat")? == "match"
+    a.quick.made_by = c.str_or("by", "")?
+}
+
+fn App.save_quick(mut a: App) {
+    let o = "{\"landing\":${a.quick.land},\"holds\":${a.quick.holds},\"echoes\":${a.quick.echoes},\"pace\":\"${if a.quick.pace { "match" } else { "beat" }}\",\"by\":\"${a.quick.made_by}\""
+    for k in QUICK_KINDS { o.push(",\"${KIND_ID[k.to_u64()]}\":${a.quick.level[k.to_u64()]}") }
+    o.push("}")
+    a.tell(["store", "quick", o])
+}
+
+fn App.keep_map(a: App) -> Kept { Kept { song: a.track().id.clone(), seq: a.ed.seq.clone(), start: a.ed.start_in(a.track()), made: a.ed.made.clone(), by: a.quick.made_by.clone() } }
+
+/// A new map for the whole song. False when no safe one was found.
+pub fn App.quick_shuffle(mut a: App) -> bool {
+    let song = a.track()
+    let seed = if a.ed.next_seed != 0 { a.ed.next_seed } else { 1 + a.stage.dice.below(999999).to_i64() }
+    let kept = a.keep_map()
+    let .Some(r) = roll(WHOLE, seed.to_u32(), song, Draft { fill: a.ed.fill, taste: taste(a.quick.level) }, []) else {
+        a.quick.note = "That one did not work out. Shuffle again."
+        return false
+    }
+    a.quick.last = .Some(move kept)
+    a.ed.last_seed = seed
+    a.ed.next_seed = 0
+    let mix: Vec<str> = []
+    for k in QUICK_KINDS { mix.push("\"${KIND_ID[k.to_u64()]}\":${a.quick.level[k.to_u64()]}") }
+    a.ed.made = Made { action: "whole", seed, mix: "{${std.text.join(mix, ",")}}", hash: hash(moves_text(r.seq, true)) }
+    a.ed.seq = r.seq.clone()
+    a.ed.part = .None
+    a.ed.sel = 0
+    a.ed.page = 0
+    a.ed.set_start(song.id, 0)
+    a.ed.fresh = false
+    a.quick.made_by = a.quick.digits()
+    a.quick.note = ""
+    a.ed.remember()
+    a.save_editor()
+    a.save_quick()
+    true
+}
+
+pub fn App.quick_plan(a: App) -> (Source, Plan) {
+    let song = a.track()
+    let start = std.num.clamp(a.ed.start_in(song), 0, song.beats() * 2 - 2)
+    let last = std.num.min(song.beats() * 2 - 2, start + 2 * (beats_in(a.ed.seq) - 1))
+    (Source { seq: a.ed.seq.clone(), start, made: a.ed.made.clone() }, Plan { moves: a.ed.seq.clone(), start, excerpt: .Some((start, last)), style: a.quick.style() })
+}
+pub fn App.quick_play(mut a: App) {
+    if a.ed.seq.is_empty() { return }
+    a.ed.part = .None
+    let (src, plan) = a.quick_plan()
+    a.play_logged(src, plan)
+}
+
+/// A first visit finds a map already waiting. A sequence of your own is never thrown away for it.
+pub fn App.quick_ready(mut a: App) {
+    if a.ed.made.action.is_empty() && a.ed.fresh && a.quick_shuffle() { a.quick.last = .None }
+}
+
+/// The whole map as one picture: every beat is a bar in its move's colour, doubles stand taller.
+fn map_picture(ev: [Event]) -> str {
+    if ev.is_empty() { return "" }
+    let w = 720.0 / ev.len().to_f64()
+    let s = "<svg viewBox='0 0 720 76' preserveAspectRatio='none' aria-hidden='true'>"
+    for i in 0..ev.len() {
+        let e = ev[i]
+        let x = i.to_f64() * w
+        let h: i64 = if e.rest { 3 } else if e.both() { 56 } else if e.kind != PLAIN { 42 } else { 28 }
+        let ink = if e.hold > 0 { "#c08cff" } else if e.rest { "#5c3440" } else { KIND_COLOUR[e.look.to_u64()].clone() }
+        s.push("<rect x='${px(x)}' y='${66 - h}' width='${px(std.num.max(0.8, w * 0.72))}' height='${h}' rx='1' fill='${ink}'/>")
+        let long = if e.hold > 0 { e.hold } else { std.num.max(e.turn, 0 - e.turn) }
+        if long > 0 { s.push("<rect x='${px(x)}' y='58' width='${px((long.to_f64() + 0.72) * w)}' height='8' fill='${ink}'/>") }
+        if e.half != NONE { s.push("<rect x='${px(x + w * 0.5)}' y='50' width='${px(std.num.max(0.8, w * 0.4))}' height='16' rx='1' fill='#fff'/>") }
+    }
+    s.push("</svg>")
+    s
+}
+
+fn qk(act: str, i: i64, j: i64, label: str, on: bool) -> str { "<button data-qk='${act}' data-i='${i}' data-j='${j}' class='${if on { "on" } else { "" }}' aria-pressed='${on}'>${label}</button>" }
+fn choice2(title: str, ink: str, act: str, no: str, yes: str, on: bool, about: str) -> str {
+    "<section class='qkMove qkPace'><span>${if ink.is_empty() { "" } else { "<i style='background:${ink}'></i>" }}${title}</span><div role='group' aria-label='${title}'>${qk(act, 0, 0, no, !on)}${qk(act, 1, 0, yes, on)}</div><small>${about}</small></section>"
+}
+
+pub fn App.quick_html(a: App) -> str {
+    let song = a.track()
+    let q = a.quick
+    let start = a.ed.start_in(song)
+    let how = q.style()
+    let ev = played(song, a.ed.seq, start, a.ed.fill, how)
+    let stale = a.ed.made.action == "whole" && !q.made_by.is_empty() && q.made_by != q.digits()
+    let name = if a.ed.made.action == "load" { esc(a.ed.made.name) } else if a.ed.made.action == "whole" && a.ed.made.seed > 0 { "Shuffle #${a.ed.made.seed}" } else { "Your sequence" }
+    let h = "<div class='qkTop'><a href='#' data-act='menu'>← Songs</a><button data-qk='full'>All tools</button></div>"
+    h.push("<label class='qkSong'><span>${esc(song.name)}</span><small>${song.shown.round().to_i64()} BPM · Change song</small><select id='qkSong' aria-label='Song'>${a.song_options(true)}</select></label>")
+    h.push("<section class='qkMap'><div><b>${name}</b><small>${clock(ev.len().to_f64() * song.beat())} long${if start > 0 { " · starts at ${clock(song.time(start))}" } else { "" }}</small></div><button data-qk='save'>Save</button>${map_picture(ev)}</section>")
+    h.push("<div class='qkRow'><button data-qk='shuffle' class='qkShuffle${if stale { " stale" } else { "" }}'>🎲 Shuffle whole song</button><button data-qk='undo' aria-label='Back to the last map'${if q.last.is_some() { "" } else { " disabled" }}>Undo</button></div>")
+    let note = if !q.note.is_empty() { q.note.clone() } else if !a.message.is_empty() { a.message.clone() } else if stale { "You changed the moves. Shuffle to use them." } else { "" }
+    h.push("<p id='labMessage' role='status'>${note}</p><p class='plWait' id='plWait' role='status'>${a.waiting_html()}</p>${a.card_html()}")
+    let (old, new) = (pairs_in(played(song, a.ed.seq, start, a.ed.fill, Style { land: -1, ..how })), pairs_in(played(song, a.ed.seq, start, a.ed.fill, Style { land: Quick { land: true, ..q.clone() }.style().land, ..how })))
+    h.push(choice2("Doubles", KIND_COLOUR[1], "land", "Old", "New", q.land, if old == 0 { "This map has no doubles." } else { "Old has ${old}. New has ${new}: each one finishes a run or opens a drop." }))
+    let plain = pairs_in(played(song, a.ed.seq, start, a.ed.fill, Style { echoes: false, ..how }))
+    let again = pairs_in(played(song, a.ed.seq, start, a.ed.fill, Style { echoes: true, ..how })) - plain
+    h.push(choice2("Echoes", "#ffc58c", "echoes", "Off", "On", q.echoes, if again == 0 { "Nothing in this map can echo." } else { "${again} in this map. Two bands on a circle means the double lands twice. This is for every song." }))
+    let extra: i64 = 0
+    for e in played(song, a.ed.seq, start, a.ed.fill, Style { pace: true, ..how }) { if e.half != NONE { extra += 1 } }
+    h.push(choice2("Pace", "", "pace", "Every beat", "Match song", q.pace, if extra == 0 { "Both play the same here. Only slow songs get extra taps." } else { "Match song adds ${extra} tap${if extra == 1 { "" } else { "s" }} between beats to this map." }))
+    let holds: i64 = 0
+    for e in played(song, a.ed.seq, start, a.ed.fill, Style { holds: true, ..how }) { if e.hold > 0 { holds += 1 } }
+    h.push(choice2("Holds", "#c08cff", "holds", "Off", "On", q.holds, if holds == 0 { "This map has no gaps, so there is nothing to hold." } else { "${holds} in this map. Press purple, keep your thumb down, let go when the ring closes." }))
+    h.push("<section class='qkMix'><h2>What’s in it</h2>")
+    for k in QUICK_KINDS {
+        let i = k.to_u64()
+        let n: i64 = 0
+        for m in a.ed.seq { if m.kind == k { n += 1 } }
+        h.push("<div class='qkMove'><span><i style='background:${KIND_COLOUR[i]}'></i>${QUICK_NAME[i]}<small>${n} now</small></span><div role='group' aria-label='${QUICK_NAME[i]}'>")
+        for v in 0..4i64 { h.push(qk("mix", k.to_i64(), v, QUICK_LEVEL[v.to_u64()], q.level[i] == v)) }
+        h.push("</div></div>")
+    }
+    if q.level[1] == 0 && q.level[3] > 0 { h.push("<small>Sweeps have a double in them, so they are out too while Doubles is off.</small>") }
+    if q.level[8] > 0 { h.push("<small>Slides: press the cyan circle on the beat, keep your thumb down and push the light round the ring to the end.</small>") }
+    h.push("</section>${a.quick_library()}<div id='dock' class='qkDock'><button id='labPlay' data-qk='play' class='primary'${if ev.is_empty() { " disabled" } else { "" }}>▶ Play</button></div>")
+    h
+}
+fn pairs_in(ev: [Event]) -> i64 {
+    let n: i64 = 0
+    for e in ev { if e.both() { n += 1 } }
+    n
+}
+
+fn App.quick_library(a: App) -> str {
+    let order: Vec<u64> = []
+    for i in 0..a.ed.patterns.len() { if !a.ed.patterns[i].deleted { order.push(i) } }
+    order.sort_by({ x, y => a.ed.patterns[y].updated.cmp(a.ed.patterns[x].updated) })
+    let h = "<section class='qkSaved'><button data-qk='library' aria-expanded='${a.quick.library}'><b>Saved maps</b><small>${order.len()} · made on any device</small><i>${if a.quick.library { "–" } else { "+" }}</i></button>"
+    if a.quick.library {
+        for i in order {
+            let p = a.ed.patterns[i]
+            let name = if a.find_song(p.song) is .Some(k) { esc(a.track_at(k).name) } else { "Any song" }
+            h.push("<button data-qk='load' data-i='${i}'><b>${esc(p.name)}</b><small>${name} · ${beats_in(p.items)} beats</small></button>")
+        }
+        h.push("<p>${esc(a.ed.sync)}</p>")
+    }
+    h.push("</section>")
+    h
+}
+
+pub fn App.quick_event(mut a: App, e: Event2) {
+    a.message = ""
+    a.quick.note = ""
+    let on = e.i == 1
+    let flash = false
+    match e.act {
+        "play" => {
+            a.quick_play()
+            return
+        }
+        "shuffle" => flash = a.quick_shuffle()
+        "undo" => {
+            let .Some(l) = std.mem.take(mut a.quick.last) else { return }
+            if a.find_song(l.song) is .Some(k) { a.song = k }
+            a.ed.seq = l.seq.clone()
+            a.ed.made = l.made.clone()
+            a.ed.set_start(l.song, l.start)
+            a.ed.part = .None
+            a.quick.made_by = l.by.clone()
+            a.quick.note = "Back to the map before."
+            a.ed.remember()
+            a.save_editor()
+            a.save_lab()
+        }
+        // A map is made for its song, so a new song gets a new one. Undo brings the old pair back.
+        "song" => {
+            let was = a.song
+            let kept = a.keep_map()
+            a.song = a.pick_song(whole(e.value, 0))
+            a.last = .None
+            if a.quick_shuffle() { a.quick.last = .Some(move kept) } else { a.song = was }
+            a.save_lab()
+        }
+        "land" => a.quick.land = on
+        "pace" => a.quick.pace = on
+        "holds" => a.quick.holds = on
+        "echoes" => a.quick.echoes = on
+        "mix" => if e.i >= 0 && e.i < 9 { a.quick.level[e.i.to_u64()] = std.num.clamp(e.j, 0, 3) }
+        "library" => a.quick.library = !a.quick.library
+        "load" => if e.i >= 0 && e.i.to_u64() < a.ed.patterns.len() {
+            let kept = a.keep_map()
+            a.load_pattern(e.i.to_u64())
+            a.quick.last = .Some(move kept)
+            a.quick.note = "Loaded. Press Play."
+            a.ed.remember()
+            a.save_editor()
+        }
+        "save" => {
+            a.ed.part = .None
+            a.tell(["ask", "prompt", "Name this map", "", "save"])
+            return
+        }
+        "full" => {
+            a.page = LAB
+            a.show(false)
+            return
+        }
+        _ => return
+    }
+    a.save_quick()
+    a.show(true)
+    if flash { a.tell(["flash", "qkMap"]) }
+}

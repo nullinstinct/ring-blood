@@ -1,0 +1,360 @@
+/// The Mechanics Lab screen: two mixes of tuning values, a timeline and a preview of any rally.
+namespace ring
+
+const FLAG: u8 = 0
+const CHOICE: u8 = 1
+const SLIDER: u8 = 2
+
+struct Knob { key: u64, title: str, kind: u8 = SLIDER, unit: str = "", choices: str = "" }
+struct Shelf { title: str, help: str, knobs: Vec<Knob> }
+
+fn slider(key: u64, title: str, unit: str) -> Knob { Knob { key, title: title.clone(), unit: unit.clone() } }
+fn flag(key: u64, title: str) -> Knob { Knob { key, title: title.clone(), kind: FLAG } }
+fn choice(key: u64, title: str, choices: str) -> Knob { Knob { key, title: title.clone(), kind: CHOICE, choices: choices.clone() } }
+fn shelf(title: str, help: str, move knobs: Vec<Knob>) -> Shelf { Shelf { title: title.clone(), help: help.clone(), knobs: move knobs } }
+
+fn shelves() -> Vec<Shelf> {
+    [
+        shelf("Pink Grip", "Catch pink and flick it across. A weak flick only loses the throw. Tap gold to finish the rally.", [
+            slider(DENSITY, "Rally frequency", "%"), slider(PASSES, "Throws per rally", ""), choice(SIDE, "Starting thumb", "Alternate|Right|Left"), flag(STREAK, "Gold exit streak")
+        ])
+        shelf("Heavy doubles", "Adjust regular pairs separately from the double just before pink.", [
+            slider(DOUBLES, "Regular double frequency", "%"), flag(LEAD_IN, "Double before Grip"), flag(FINAL, "Final double")
+            flag(SPACING, "Avoid repeating a tap in a pair"), slider(BREAKS, "Bars without pairs before a drop", "")
+        ])
+        shelf("Tap patterns", "Choose a route for the ordinary beats between rallies.", [choice(PATTERN, "Movement", "Follow song|Wide sweep|Circle|Snap back|Swing")])
+        shelf("Throw feel", "The ball still reaches the next beat. Lower settings make a flick easier.", [slider(FLICK, "Minimum swipe", "radius"), slider(AIM, "Direction accuracy", "%")])
+        shelf("Hit effects", "Scale the impact of each Perfect. Device motion preferences still apply.", [
+            slider(SLAM, "Heavy double", "%"), slider(CATCH_POWER, "Grip catch", "%"), slider(SINGLE, "Single tap", "%")
+        ])
+        shelf("Transitions", "Choose what your thumbs do before pink and after gold.", [
+            choice(ENTRY, "Into Grip", "Follow double setting|Center tap|Double → center tap|Center tap → double|Side tap → center tap")
+            choice(EXIT, "After gold", "Far diagonal|Center tap|Across the ring|Heavy double"), choice(FOLLOW, "One beat later", "Follow song|Heavy double|Center tap|Side tap")
+            choice(AXIS, "Throw direction", "Horizontal|Upper right ↔ lower left|Lower right ↔ upper left|Rotate each rally")
+        ])
+        shelf("Rhythm & sections", "Uses the intensity sections already marked in each song.", [
+            choice(SECTION, "Where rallies appear", "Entire song|Loud sections only|Outside loud sections|Skip quiet sections")
+            choice(RESTS, "Leave space on beats 2 and 4", "Keep all beats|Quiet singles only|All ordinary singles")
+            choice(SHAPE, "Double placement", "Follow song|Horizontal|Alternate diagonals|Rotate all three axes")
+        ])
+        shelf("Timing & motion", "A shorter catch window needs more precise timing. Higher damping settles the ring faster.", [
+            slider(WINDOW, "Grip timing ±", " ms"), slider(SPRING, "Spring stiffness", "%"), slider(DAMPING, "Damping", "%"), slider(FLASH, "Rim flash", " ms")
+        ])
+    ]
+}
+
+fn Knob.html(q: Knob, v: i64) -> str {
+    let k = TUNE_KEY[q.key]
+    if q.kind == FLAG { return "<label class='switch'>${q.title}<input type='checkbox' data-setting='${q.key}' id='lab-${k}'${if v != 0 { " checked" } else { "" }}></label>" }
+    if q.kind == CHOICE {
+        let list = ""
+        let names = q.choices.split("|")
+        for i in 0..names.len() { list.push(option("${i}", names[i], v == i.to_i64())) }
+        return "<label>${q.title}<select id='lab-${k}' data-setting='${q.key}'>${list}</select></label>"
+    }
+    let (lo, hi, step) = LIMITS[q.key]
+    "<label>${q.title}<output id='out-${k}'></output><input id='lab-${k}' data-setting='${q.key}' type='range' min='${lo}' max='${hi}' step='${step}' value='${v}'></label>"
+}
+
+pub fn App.song_options(a: App, short: bool) -> str {
+    let now = a.song
+    let out = ""
+    for i in 0..a.songs() {
+        let s = a.track_at(i)
+        let label = if short { "${s.name} · ${s.shown.round().to_i64()}${if s.half { " BPM (½)" } else { " BPM" }}" } else { "${s.name}  ·  ${bpm_text(s)} BPM${if s.half { " · half-time" } else { "" }}" }
+        out.push(option("${i}", esc(label), i == now))
+    }
+    out
+}
+
+pub fn App.lab_html(a: App) -> str {
+    let t = a.tune()
+    let h = "<div class='labTop'><a href='#' data-act='menu'>← Songs</a><small>Written in Blood</small></div><h1>Mechanics Lab</h1>"
+    h.push(button("simple", "🎲  Simple Lab · shuffle, play and rate", ""))
+    h.push(button("choreo", "◎  Ring editor · build your own sequence", "chOpen"))
+    let status = if !a.message.is_empty() { a.message.clone() } else if a.last is .Some(l) { "Mix ${if l.slot == 1 { "B" } else { "A" }} · ${l.catches} catches · ${l.misses} misses" } else { "Tap the timeline to preview four beats. Switch A/B to compare." }
+    h.push("<p id='labMessage' role='status'>${status}</p>${a.card_html()}")
+    if a.shared.is_some() { h.push(button("import", "Load shared settings into this mix", "primary")) }
+    h.push("<select id='labSong' aria-label='Song'>${a.song_options(false)}</select><div class='row tabs'>")
+    h.push(button("slot0", "Mix A", chosen(a.active == 0)))
+    h.push(button("slot1", "Mix B", chosen(a.active == 1)))
+    h.push(button("copy", if a.active == 1 { "Copy B → A" } else { "Copy A → B" }, ""))
+    h.push("</div><section id='scorecard'><div id='counts'></div><div id='strip' data-act='strip' title='Select a bar'></div><div id='beats'></div><div class='row'>")
+    h.push("${button("prev", "‹", "")}<small id='barTitle'></small>${button("next", "›", "")}</div>")
+    h.push("<label class='switch'>Start here · 4-beat lead-in<input id='fromBar' type='checkbox'${if a.from_bar { " checked" } else { "" }}></label></section>")
+    let all = shelves()
+    for i in [5u64, 0, 1, 6, 2, 3, 7, 4] {
+        h.push("<details${if (a.open >> i.to_u32()) & 1u32 == 1 { " open" } else { "" }} data-group='${i}'><summary>${all[i].title}</summary>")
+        if i == 5 {
+            h.push("<div class='row flowNav'>${button("flowPrev", "‹", "")}<b id='flowTitle'></b>${button("flowNext", "›", "")}</div><div id='sequence'></div><small id='flowInfo'></small><button id='tryFlow' data-act='excerpt'>▶ Try this transition</button>")
+        }
+        h.push("<p>${all[i].help}</p>")
+        for q in all[i].knobs { h.push(q.html(t[q.key])) }
+        h.push("</details>")
+    }
+    h.push("<div class='row'>${button("reset", "Reset to Rally +", "")}${button("share", "Copy mix link", "")}</div><input id='labLink' readonly hidden aria-label='Mix link'>")
+    h.push("<p>A and B save automatically across songs in this browser. Reset changes the selected mix only.</p>")
+    h.push("<div id='dock'><small id='labStatus'></small><button id='labPlay' data-act='play' class='primary'>Play</button></div>")
+    h
+}
+
+fn beat_colour(e: Event) -> str {
+    if e.rest { "#4a252e" } else if e.kind == THROW { "#ff579f" } else if e.kind == CATCH { "#ffca69" } else if e.both() { "#69ecda" } else { "#ac717c" }
+}
+fn icon_at(p: u8) -> (f64, f64) {
+    if p >= 6 { return (35.0, 35.0) }
+    let a = p.to_f64() * std.f64.PI / 3.0
+    (35.0 + 25.0 * std.f64.cos(a), 35.0 + 25.0 * std.f64.sin(a))
+}
+fn icon(e: Event) -> str {
+    if e.rest { return "<span><svg viewBox='0 0 70 70'><path d='M20 35H50' stroke='#9c7980' stroke-width='3'/></svg>Rest</span>" }
+    let col = beat_colour(e)
+    let p = icon_at(e.a)
+    let dots = "<circle cx='${px(p.0)}' cy='${px(p.1)}' r='8' fill='${col}'/>"
+    let path = ""
+    if e.both() {
+        let q = icon_at(e.b)
+        dots.push("<circle cx='${px(q.0)}' cy='${px(q.1)}' r='8' fill='${col}'/>")
+        path = "<path d='M${px(p.0)} ${px(p.1)}L${px(q.0)} ${px(q.1)}' stroke='${col}' stroke-width='3'/>"
+    } else if e.kind == THROW {
+        path = "<path d='M16 35H54M44 26L54 35L44 44' transform='rotate(${e.a.to_i64() * 60 + 180} 35 35)' fill='none' stroke='${col}' stroke-width='3'/>"
+    }
+    let label = if e.kind == THROW { "Flick" } else if e.kind == CATCH { "Catch" } else if e.both() { "Double" } else { "Tap" }
+    "<span><svg viewBox='0 0 70 70'><circle cx='35' cy='35' r='25' fill='none' stroke='#6e404b' stroke-width='2'/>${path}${dots}</svg>${label}</span>"
+}
+fn icons(chart: [Event], from: i64, to: i64) -> str {
+    let out = ""
+    for i in std.num.max(0i64, from)..std.num.min(to, chart.len().to_i64()) { out.push(icon(chart[i.to_u64()])) }
+    out
+}
+
+/// The bars where a rally starts.
+fn rally_starts(chart: [Event]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..chart.len() { if chart[i].kind == THROW && !chart[i].chained { out.push(i.to_i64() / 4) } }
+    out
+}
+
+/// Recompose the chart and refresh everything on the screen that depends on it.
+pub fn App.preview(mut a: App) {
+    let song = a.track()
+    let t = a.tune()
+    let chart = compose(song, t)
+    let (taps, pairs, rallies, throws) = (0i64, 0i64, 0i64, 0i64)
+    for e in chart {
+        if e.kind == CATCH { rallies += 1 } else if e.kind == THROW { throws += 1 } else if e.both() { pairs += 1 } else if !e.rest { taps += 1 }
+    }
+    for s in shelves() {
+        for q in s.knobs {
+            if q.kind != SLIDER { continue }
+            let v = t[q.key]
+            let text = if q.key == DENSITY { "${rallies} rallies" } else if q.unit == "radius" { "${v.to_f64() / 10.0}% of radius" } else { "${v}${q.unit}" }
+            a.tell(["text", "out-${TUNE_KEY[q.key]}", text])
+        }
+    }
+    a.tell(["html", "counts", "<span><b>${taps}</b>Taps</span><span><b>${pairs}</b>Doubles</span><span><b>${rallies}</b>Rallies</span><span><b>${throws}</b>Throws</span>"])
+    let strip = ""
+    for b in 0..song.bars {
+        strip.push("<i class='${if b == a.bar { "selected" } else { "" }}'>")
+        for q in 0..4i64 { strip.push("<b style='background:${beat_colour(chart[(b * 4 + q).to_u64()])}'></b>") }
+        strip.push("</i>")
+    }
+    a.tell(["html", "strip", strip])
+    a.tell(["text", "barTitle", "Bar ${a.bar + 1} / ${song.bars}  ·  ${clock(song.time(a.bar * 8))}"])
+    a.tell(["html", "beats", icons(chart, a.bar * 4, a.bar * 4 + 4)])
+    let starts = rally_starts(chart)
+    a.focus = -1
+    let at: u64 = 0
+    for i in 0..starts.len() {
+        if starts[i] >= a.bar {
+            a.focus = starts[i]
+            at = i
+            break
+        }
+    }
+    if a.focus < 0 && !starts.is_empty() { a.focus = starts[0] }
+    if a.focus >= 0 {
+        let i = a.focus * 4
+        let end = i + t[PASSES] + 3
+        let paused = t[ENTRY] == 0 && t[LEAD_IN] != 0 && song.on_break(t[BREAKS], (i - 1) / 4)
+        for k in std.num.max(0i64, i - 2)..std.num.min(end, chart.len().to_i64()) { if chart[k.to_u64()].paused { paused = true } }
+        a.tell(["text", "flowTitle", "Rally ${at + 1} / ${starts.len()} · Bar ${a.focus + 1}"])
+        a.tell(["html", "sequence", icons(chart, i - 2, end)])
+        a.tell(["text", "flowInfo", if paused { "Pre-drop break · doubles paused here." } else { "Two beats in · ${t[PASSES]} throws · catch · two beats out" }])
+    } else {
+        a.tell(["text", "flowTitle", "No rallies"])
+        a.tell(["html", "sequence", ""])
+        a.tell(["text", "flowInfo", "Raise rally frequency or change the song sections."])
+    }
+    a.tell(["able", "tryFlow", if a.focus >= 0 { "1" } else { "" }])
+    a.tell(["text", "labPlay", "▶  Play ${if a.active == 1 { "B" } else { "A" }}${if a.from_bar { " · Bar ${a.bar + 1}" } else { " · Full song" }}"])
+    a.tell(["text", "labStatus", "Saved on this device"])
+    a.save_lab()
+}
+
+pub fn App.lab(mut a: App, e: Event2) {
+    let song = a.track()
+    if e.kind == "toggle" {
+        let bit = 1u32 << std.num.clamp(e.i, 0, 7).to_u32()
+        a.open = if e.value == "1" { a.open | bit } else { a.open & (0xffffffffu32 ^ bit) }
+        return
+    }
+    if e.kind == "input" || e.kind == "change" {
+        if e.id == "lookSel" {
+            a.turn_look(whole(e.value, 0) - a.stage.look.to_i64())
+            return
+        }
+        if e.id == "echoSel" {
+            a.quick.echoes = e.value == "1"
+            a.save_quick()
+            return
+        }
+        if e.id == "labSong" {
+            a.song = a.pick_song(whole(e.value, 0))
+            if a.page == DRILLS {
+                a.last = .None
+                a.save_lab()
+                a.show(true)
+                return
+            }
+            a.bar = 3
+            a.last = .None
+            a.tell(["text", "labMessage", "Tap the timeline to preview four beats."])
+        } else if e.id == "fromBar" {
+            a.from_bar = e.value == "1"
+        } else {
+            let k = e.i.to_u64()
+            let v = whole(e.value, -1)
+            if e.i < 0 || k >= TUNES || !allowed(k, v) { return }
+            a.mixes[a.active][k] = v
+        }
+        a.preview()
+        return
+    }
+    if e.act.starts_with("rg-") {
+        a.ring_event2(e.act.replace("rg-", ""), e.i)
+        return
+    }
+    a.message = ""
+    match e.act {
+        "menu" => {
+            a.page = MENU
+            a.last = .None
+            a.show(false)
+        }
+        "open" => {
+            // A phone gets the simple Lab first.
+            a.page = if a.small { QUICK } else { LAB }
+            a.last = .None
+            a.show(false)
+        }
+        "choreo" => {
+            a.page = EDITOR
+            a.last = .None
+            a.show(false)
+            a.sync_library()
+            a.sync_log()
+        }
+        "board" => a.open_board()
+        "rings" => {
+            a.page = RINGS
+            a.last = .None
+            a.show(false)
+            a.sync_log()
+        }
+        "simple" => {
+            a.page = QUICK
+            a.last = .None
+            a.show(false)
+            a.sync_library()
+            a.sync_log()
+        }
+        "practice" => {
+            a.page = DRILLS
+            a.last = .None
+            a.show(false)
+        }
+        "drill" => if e.i >= 0 { a.play_drill(e.i.to_u64()) }
+        "drillAgain" => a.play_drill(a.drill ?? 0u64)
+        "drillShow" => {
+            a.play_drill(a.drill ?? 0u64)
+            a.log.pending = .None
+            a.log.shown = ""
+            a.bot = .Some(Bot { skill: 2, dice: Dice { state: a.stage.dice.state } })
+        }
+        "drillNext" => a.play_drill(((a.drill ?? 0u64) + 1) % 12)
+        "addSong" => a.tell(["pick"])
+        "slower" | "faster" | "bar" => a.fix_own(e.act)
+        "songs" => if a.trying.is_some() { a.tried(.None) } else { a.show(false) }
+        "resume" => a.play(std.mem.replace(mut a.plan, Plan {}))
+        "strip" => {
+            a.bar = std.num.clamp((e.x * song.bars.to_f64()).floor().to_i64(), 0, song.bars - 1)
+            a.preview()
+        }
+        "prev" | "next" => {
+            a.bar = (a.bar + song.bars + if e.act == "next" { 1 } else { -1 }) % song.bars
+            a.preview()
+        }
+        "flowPrev" | "flowNext" => {
+            let starts = rally_starts(compose(song, a.tune()))
+            for i in 0..starts.len() {
+                if starts[i] != a.focus { continue }
+                let n = starts.len()
+                a.bar = starts[(i + if e.act == "flowNext" { 1 } else { n - 1 }) % n]
+                break
+            }
+            a.preview()
+        }
+        "excerpt" => if a.focus >= 0 {
+            let first = a.focus * 8
+            a.play(Plan { excerpt: .Some((first - 4, first + a.tune()[PASSES] * 2 + 4)), style: Style { echoes: a.quick.echoes } })
+        }
+        "play" => a.play_logged(Source {}, Plan { from: if a.from_bar { a.bar * 8 } else { 0 }, style: Style { echoes: a.quick.echoes } })
+        "slot0" | "slot1" => {
+            a.active = if e.act == "slot1" { 1 } else { 0 }
+            a.show(true)
+        }
+        "copy" => a.tell(["ask", "confirm", "Replace the other mix with these settings?", "", "copy"])
+        "reset" => a.tell(["ask", "confirm", "Reset this mix to Rally +?", "", "reset"])
+        "import" => a.tell(["ask", "confirm", "Replace the selected mix with the shared settings?", "", "import"])
+        "share" => {
+            let link = song.id.clone()
+            for v in a.tune() { link.push(",${v}") }
+            a.tell(["share", link])
+        }
+        _ => {}
+    }
+}
+
+/// The player answered a question asked with "ask".
+fn App.answer(mut a: App, e: Event2) {
+    if e.none { return }
+    match e.id {
+        "copy" => {
+            a.mixes[1 - a.active] = a.tune()
+            a.active = 1 - a.active
+        }
+        "reset" => a.mixes[a.active] = DEFAULT_TUNE
+        "clearScores" => {
+            a.clear_scores()
+            return
+        }
+        "import" => {
+            let .Some(s) = a.shared else { return }
+            a.song = s.0
+            a.mixes[a.active] = s.1
+            a.bar = 3
+            a.shared = .None
+            a.tell(["unlink"])
+        }
+        "note" => {
+            a.set_note(e.value)
+            return
+        }
+        _ => {
+            a.edit_answer(e)
+            return
+        }
+    }
+    a.show(true)
+}

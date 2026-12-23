@@ -1,0 +1,111 @@
+/// The doors between the browser and the game. The browser holds one number, the game's handle.
+namespace ring
+
+pub fn main() {}
+
+@export("ring_new")
+pub fn ring_new(seed: u32) -> u64 { std.hot.box_new<App>(App.new(seed)) }
+
+/// The same, with the flight recorder on from the first moment.
+@export("ring_new_recorded")
+pub fn ring_new_recorded(seed: u32) -> u64 {
+    let a = App.new(seed)
+    a.record(seed)
+    std.hot.box_new<App>(move a)
+}
+
+/// Copy the tape so far. Returns its size; when it does not fit, nothing is copied. 0 means not recording.
+@export("ring_tape")
+pub fn ring_tape(raw: u64, mut out: [u8]) -> u32 {
+    let a = std.hot.box_take<App>(raw)
+    let n: u64 = 0
+    if a.rec is .Some(q) {
+        let d = q.tape.view_of()
+        n = d.len()
+        if n <= out.len() { let _ = std.slice.copy_from(mut out[0..n], d) }
+    }
+    std.hot.box_put(raw, move a)
+    n.to_u32()
+}
+
+/// Something happened: a tap on a button, a reply from the server, a new screen size. JSON in.
+@export("ring_event")
+pub fn ring_event(raw: u64, text: [u8]) {
+    let a = std.hot.box_take<App>(raw)
+    a.door_event(text)
+    std.hot.box_put(raw, move a)
+}
+
+/// A touch on the ring. `heard` is the song second at the moment of the touch, below zero for silence.
+@export("ring_touch")
+pub fn ring_touch(raw: u64, kind: u32, id: u32, x: f64, y: f64, heard: f64) {
+    let a = std.hot.box_take<App>(raw)
+    a.door_touch(kind, id, x, y, heard)
+    std.hot.box_put(raw, move a)
+}
+
+/// One frame. Returns the number of shapes written to `shapes`, or 0xffffffff when nothing should be drawn.
+@export("ring_tick")
+pub fn ring_tick(raw: u64, now: f64, heard: f64, sound: [u8], mut scene: [f32], mut shapes: [f32]) -> u32 {
+    let a = std.hot.box_take<App>(raw)
+    let drawn = a.door_frame(now, heard, sound, mut scene)
+    let count = 0xffffffffu32
+    if drawn is .Some(n) {
+        let fit = std.num.min(n, shapes.len() / STRIDE)
+        for i in 0..fit * STRIDE { shapes[i] = a.sheet.data[i] }
+        count = fit.to_u32()
+    }
+    std.hot.box_put(raw, move a)
+    count
+}
+
+/// The sparks around the ring, for the GPU: angle, distance and heat for each one. Returns how many.
+@export("ring_swarm")
+pub fn ring_swarm(raw: u64, mut out: [f32]) -> u32 {
+    let a = std.hot.box_take<App>(raw)
+    let n = std.num.min(SPARKS, out.len() / 3)
+    for i in 0..n {
+        out[i * 3] = a.stage.swarm.a[i]
+        out[i * 3 + 1] = a.stage.swarm.r[i]
+        out[i * 3 + 2] = a.stage.swarm.hot[i]
+    }
+    std.hot.box_put(raw, move a)
+    n.to_u32()
+}
+
+/// Take the queued commands as JSON. When they do not fit, returns the size needed and keeps them.
+@export("ring_commands")
+pub fn ring_commands(raw: u64, mut out: [u8]) -> u32 {
+    let a = std.hot.box_take<App>(raw)
+    let n = a.door_commands(mut out)
+    std.hot.box_put(raw, move a)
+    n
+}
+
+/// For automatic players: x, y, milliseconds until due, and kind for each live dot. Returns how many.
+@export("ring_dots")
+pub fn ring_dots(raw: u64, mut out: [f32]) -> u32 {
+    let a = std.hot.box_take<App>(raw)
+    let n: u64 = 0
+    if a.run is .Some(r) {
+        for d in r.dots {
+            if (n + 1) * 4 > out.len() { break }
+            let p = a.stage.pos(d.pad)
+            out[n * 4] = p.0.to_f32()
+            out[n * 4 + 1] = p.1.to_f32()
+            out[n * 4 + 2] = d.due().to_f32()
+            out[n * 4 + 3] = d.kind.to_f32()
+            n += 1
+        }
+    }
+    std.hot.box_put(raw, move a)
+    n.to_u32()
+}
+
+/// The player's own song, heard by the page: its sound at 11,025 Hz, the beat tracker's beats and bar starts, and `about` as JSON.
+@export("ring_own")
+pub fn ring_own(raw: u64, sound: [f32], beats: [f32], downs: [f32], about: [u8]) {
+    let a = std.hot.box_take<App>(raw)
+    a.door_own(sound, beats, downs, about)
+    std.hot.box_put(raw, move a)
+}

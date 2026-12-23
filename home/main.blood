@@ -1,0 +1,51 @@
+/// The homepage, written by Blood. `sh build.sh` runs this and saves page.html; the deploy only fills in the build number.
+namespace home
+
+struct Link { href: str, name: str, about: str }
+fn link(href: str, name: str, about: str) -> Link { Link { href: href.clone(), name: name.clone(), about: about.clone() } }
+
+/// The names must match the circles in menu/menu.blood, which finds each link by its name.
+fn links() -> Vec<Link> {
+    [
+        link("play/blood.html", "Play", "every song, and the full Lab")
+        link("play/blood.html?page=rings", "Rings", "echoes, better doubles, six rings")
+        link("play/blood.html?page=quick", "Simple Lab", "shuffle a map and rate it")
+        link("play/blood.html?page=mechanics", "Mechanics", "practise one move at a time")
+        link("play/mechanics.html", "Mechanics Lab", "the original, before Blood")
+        link("play/instrument-v25.html", "Instrument v25", "the original, before Blood")
+    ]
+}
+
+fn Link.html(l: Link) -> str { "<a href=\"${l.href}\" data-name=\"${l.name}\">${l.name}<small>${l.about}</small></a>" }
+
+fn page(css: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"theme-color\" content=\"#0d0305\"><title>Ring</title>
+<style>${css}</style></head><body>
+<header><h1>Ring</h1><p>A rhythm game for two thumbs, written in Blood</p></header>
+<main id=\"stage\"><canvas aria-hidden=\"true\"></canvas><nav>
+${std.text.join(links().map({ l => l.html() }), "\n")}
+</nav></main>
+<footer>build @BUILD@</footer>
+<script type=\"module\" src=\"home/menu.js\"></script>
+</body></html>
+"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let css = std.sys.Fs.read_text("home.css")?
+            std.sys.write_text("page.html", page(css))?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1
+            std.Malformed { .. } => 1
+        }
+    }
+}
+
+test "every link shows up once" {
+    let html = page("")
+    for l in links() { assert html.split("href=\"${l.href}\"").len() == 2 }
+    assert html.contains("@BUILD@")
+}

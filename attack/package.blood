@@ -1,0 +1,11 @@
+/// Lets a random player loose on the game.
+Package {
+    name: "attack"
+    src: "."
+    entry: "attack.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "tape", source: .Path { path: "../tape" } }
+        Dep { name: "ring", source: .Path { path: "../game" } }
+    ]
+}

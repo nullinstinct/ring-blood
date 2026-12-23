@@ -1,0 +1,75 @@
+/// The comfort rule, checked against every possible row of four beats rather than a few examples.
+/// The rule: a pair is always wide, and never lands on a circle a thumb just used.
+namespace ring
+
+const NO_WAY: i64 = 99
+
+/// Slow and obvious on purpose: try every choice, return the fewest changes. It shares no code with `protect`.
+fn fewest(notes: [Note], i: u64, prev: Beat) -> i64 {
+    if i == notes.len() { return 0 }
+    let n = notes[i]
+    if n.beat.rest { return fewest(notes, i + 1, n.beat) }
+    let best = NO_WAY
+    for o in 0..4u8 {
+        let b = n.beat
+        if o > 0 {
+            if n.fixed || b.b == NONE { continue }
+            b.a = o - 1
+            b.b = o + 2
+        }
+        if b.b != NONE && !(b.a < 6 && b.b < 6 && (b.a + 2) % 6 != (b.b + 1) % 6 && (b.b + 2) % 6 != (b.a + 1) % 6 && b.a != b.b) { continue }
+        let pairs = b.b != NONE || prev.b != NONE
+        let shared = b.a == prev.a || b.a == prev.b || (b.b != NONE && (b.b == prev.a || b.b == prev.b))
+        if !prev.rest && pairs && shared { continue }
+        best = std.num.min(best, fewest(notes, i + 1, b) + if o > 0 { 1i64 } else { 0i64 })
+    }
+    best
+}
+
+test "every row of four beats gets the fewest changes that make it comfortable, or an honest no" {
+    let kinds: Vec<Note> = [Note { beat: Beat { a: C, rest: true } }]
+    for fixed in [false, true] {
+        for p in 0..7u8 { kinds.push(Note { beat: Beat { a: p }, fixed }) }
+        for q in [(0u8, 3u8), (1u8, 4u8), (2u8, 5u8), (0u8, 1u8), (6u8, 0u8)] { kinds.push(Note { beat: Beat { a: q.0, b: q.1 }, fixed }) }
+    }
+    let n = kinds.len()
+    let (tried, refused): (u64, u64) = (0, 0)
+    for code in 0..n * n * n * n {
+        let row: Vec<Note> = [kinds[code % n], kinds[code / n % n], kinds[code / (n * n) % n], kinds[code / (n * n * n)]]
+        let want = fewest(row, 0, Beat { a: NONE, rest: true })
+        let old: Vec<Note> = row.clone()
+        let ok = protect(mut row)
+        assert ok == (want < NO_WAY)
+        tried += 1
+        if !ok {
+            refused += 1
+            continue
+        }
+        let changed: i64 = 0
+        for i in 0..4u64 {
+            let (a, b) = (old[i].beat, row[i].beat)
+            if a.a == b.a && a.b == b.b { continue }
+            assert !old[i].fixed && a.b != NONE
+            changed += 1
+        }
+        assert changed == want
+        assert fewest(row, 0, Beat { a: NONE, rest: true }) == 0
+    }
+    assert tried == 390625 && refused > 0
+}
+
+test "five thousand shuffles stay comfortable and never touch a locked beat" {
+    let dice = Dice { state: 77 }
+    for seed in 1..5001u32 {
+        let row: Vec<Note> = []
+        for _i in 0..48u64 {
+            let p = dice.below(7).to_u8()
+            let k = dice.below(10)
+            row.push(Note { beat: if k == 0 { Beat { a: C, rest: true } } else if k < 4 && p < 6 { Beat { a: p, b: opposite(p) } } else { Beat { a: p } }, fixed: dice.below(12) == 0 })
+        }
+        let old: Vec<Note> = row.clone()
+        let ok = shuffle(mut row, seed)
+        for i in 0..48u64 { if old[i].fixed { assert row[i].beat.a == old[i].beat.a && row[i].beat.b == old[i].beat.b } }
+        if ok { for i in 0..47u64 { assert fewest(row.slice(i, i + 2), 0, Beat { a: NONE, rest: true }) == 0 } }
+    }
+}

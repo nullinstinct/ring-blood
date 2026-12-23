@@ -1,0 +1,286 @@
+/// The flight recorder. Everything that reaches the game comes through the doors here. While recording, each door
+/// also writes down what came in, and a fingerprint of what the game did with it.
+/// Nothing is recorded unless the page asks, and an idle recorder costs one check per door.
+namespace ring
+
+const T_SEED: u8 = 1
+const T_EVENT: u8 = 2
+const T_TOUCH: u8 = 3
+const T_FRAME: u8 = 4
+const T_OWN: u8 = 5
+const T_SAID: u8 = 6
+const T_SHOWN: u8 = 7
+
+/// Sparks are the biggest thing drawn, so they are fingerprinted only this often. Any change in them lasts.
+const SPARK_EVERY: u64 = 30
+
+pub struct Recorder { tape: tape.Tape, frames: u64 = 0 }
+
+/// Start recording. Only a game that has done nothing yet can be replayed, so this belongs right after `App.new`.
+pub fn App.record(mut a: App, seed: u32) {
+    let t = tape.Tape.new()
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(seed)
+    t.add(T_SEED, w.view_of())
+    a.rec = .Some(Recorder { tape: move t })
+}
+
+/// Write one note, when recording.
+fn App.jot(mut a: App, kind: u8, body: [u8]) {
+    let .Some(q) = std.mem.take(mut a.rec) else { return }
+    q.tape.add(kind, body)
+    if kind == T_SHOWN { q.frames += 1 }
+    a.rec = .Some(move q)
+}
+
+pub fn App.door_event(mut a: App, text: [u8]) {
+    a.jot(T_EVENT, text)
+    a.event(text)
+}
+
+pub fn App.door_touch(mut a: App, kind: u32, id: u32, x: f64, y: f64, heard: f64) {
+    if a.rec is .Some(_) {
+        let w = std.bytes.Writer.with_capacity(32)
+        w.push_u32_le(kind)
+        w.push_u32_le(id)
+        for v in [x, y, heard] { w.push_u64_le(v.to_bits()) }
+        a.jot(T_TOUCH, w.view_of())
+    }
+    if a.bot.is_some() {
+        if kind == DOWN && !a.board { a.finish(STOPPED) }
+    } else if a.board {
+    } else if std.mem.take(mut a.run) is .Some(r) {
+        r.touch(mut a.stage, kind, id.to_i64(), (x, y), heard)
+        a.run = .Some(move r)
+    }
+}
+
+pub fn App.door_frame(mut a: App, now: f64, heard: f64, sound: [u8], mut scene: [f32]) -> Option<u64> {
+    if a.rec is .Some(_) {
+        let w = std.bytes.Writer.with_capacity(16 + sound.len())
+        w.push_u64_le(now.to_bits())
+        w.push_u64_le(heard.to_bits())
+        w.push_bytes(sound)
+        a.jot(T_FRAME, w.view_of())
+    }
+    let drawn = a.tick(now, heard, sound, mut scene)
+    if a.rec is .Some(q) {
+        let w = std.bytes.Writer.with_capacity(64)
+        w.push_u64_le(drawn ?? 0xffffffffu64)
+        if drawn.is_some() {
+            w.push_u64_le(tape.print_f32(scene))
+            w.push_u64_le(tape.print_f32(a.sheet.data))
+            let sparks: u64 = 0
+            if q.frames % SPARK_EVERY == 0 { sparks = tape.mix(tape.print_f32(a.stage.swarm.a), tape.mix(tape.print_f32(a.stage.swarm.r), tape.print_f32(a.stage.swarm.hot))) }
+            w.push_u64_le(sparks)
+            if a.run is .Some(r) { for v in [r.score, r.streak, r.misses] { w.push_u64_le(std.num.max(0i64, v).to_u64()) } }
+        }
+        a.jot(T_SHOWN, w.view_of())
+    }
+    drawn
+}
+
+/// Hand over the queued commands when they fit. Returns the room they need, or 0 when there are none.
+pub fn App.door_commands(mut a: App, mut out: [u8]) -> u32 {
+    let n = a.out.len()
+    if n == 0 { return 0 }
+    if n + 1 <= out.len() {
+        let text = a.out.view_of()
+        for i in 0..n { out[i] = text[i] }
+        out[n] = 93 // the closing bracket
+        if a.rec is .Some(_) { a.jot(T_SAID, out[0..n + 1]) }
+        a.out = std.bytes.Bytes.new()
+    }
+    (n + 1).to_u32()
+}
+
+pub fn App.door_own(mut a: App, sound: [f32], beats: [f32], downs: [f32], about: [u8]) {
+    if a.rec is .Some(_) {
+        let w = std.bytes.Writer.with_capacity(16 + sound.len() * 4)
+        for list in [sound, beats, downs] {
+            w.push_u32_le(list.len().to_u32())
+            for i in 0..list.len() { w.push_u32_le(list[i].to_bits()) }
+        }
+        w.push_bytes(about)
+        a.jot(T_OWN, w.view_of())
+    }
+    if a.busy != TO_LEARN { return }
+    let (id, name) = ("own", "Your song")
+    try {
+        let c = std.json.Cursor.new(about)
+        id = c.str_or("id", "own")?
+        name = clip(c.str_or("name", "Your song")?, 80)
+    } catch { std.json.Bad { .. } => {} }
+    a.learned(learn(sound, beats, downs, id, name))
+}
+
+// ---------- Playing a tape back ----------
+
+fn f64_in(mut r: std.bytes.Reader) -> Option<f64> { .Some(std.f64.from_bits(r.u64_le()?)) }
+fn list_in(mut r: std.bytes.Reader) -> Option<Vec<f32>> {
+    let n = r.u32_le()?
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(std.f32.from_bits(r.u32_le()?)) }
+    .Some(out)
+}
+
+/// Feed one incoming note to the game through the same door as the first time. Results on the tape are skipped.
+fn App.feed(mut a: App, n: tape.Note, mut scene: [f32], mut room: Vec<u8>) -> Option<()> {
+    let r = std.bytes.Reader.new(n.body)
+    if n.kind == T_EVENT { a.door_event(n.body) }
+    if n.kind == T_TOUCH {
+        let (kind, id) = (r.u32_le()?, r.u32_le()?)
+        let (x, y, heard) = (f64_in(mut r)?, f64_in(mut r)?, f64_in(mut r)?)
+        a.door_touch(kind, id, x, y, heard)
+    }
+    if n.kind == T_FRAME {
+        let (now, heard) = (f64_in(mut r)?, f64_in(mut r)?)
+        let _ = a.door_frame(now, heard, r.take(r.remaining())?, mut scene)
+    }
+    if n.kind == T_OWN {
+        let (sound, beats, downs) = (list_in(mut r)?, list_in(mut r)?, list_in(mut r)?)
+        a.door_own(sound, beats, downs, r.take(r.remaining())?)
+    }
+    if n.kind == T_SAID {
+        while a.out.len() + 1 > room.len() { for _ in 0..room.len() + 1024 { room.push(0) } }
+        let _ = a.door_commands(mut room)
+    }
+    .Some(())
+}
+
+/// Play a tape into a fresh game and return the tape that game makes. Nothing if the tape has no start.
+pub fn replay(old: [u8]) -> Option<tape.Tape> {
+    if !tape.is_tape(old) { return .None }
+    let r = tape.open(old)
+    let first = tape.next(mut r)?
+    if first.kind != T_SEED { return .None }
+    let head = std.bytes.Reader.new(first.body)
+    let seed = head.u32_le()?
+    let a = App.new(seed)
+    a.record(seed)
+    let scene: [f32; 88] = [0.0; 88]
+    let room: Vec<u8> = []
+    while tape.next(mut r) is .Some(n) { let _ = a.feed(n, mut scene, mut room) }
+    let q = std.mem.take(mut a.rec)?
+    .Some(q.tape)
+}
+
+/// What a comparison found.
+pub struct Verdict { same: bool, frames: u64, touches: u64, text: str }
+
+fn said(body: [u8]) -> str { std.text.from_utf8_lossy(body) }
+
+/// Where two pieces of text part ways, with a little before it.
+fn split_at(a: str, b: str) -> str {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    let k = std.bytes.common_prefix_len(x, y)
+    let from = k - std.num.min(k, 30)
+    "\n  before: …${std.text.from_utf8_lossy(x[from..std.num.min(x.len(), k + 90)])}\n  now:    …${std.text.from_utf8_lossy(y[from..std.num.min(y.len(), k + 90)])}"
+}
+
+fn whole_numbers(body: [u8]) -> Vec<i64> {
+    let r = std.bytes.Reader.new(body)
+    let out: Vec<i64> = []
+    while r.i64_le() is .Some(v) { out.push(v) }
+    out
+}
+
+/// Say in plain words how one frame came out differently.
+fn frame_change(a: [u8], b: [u8]) -> str {
+    let (x, y) = (whole_numbers(a), whole_numbers(b))
+    if x.len() != y.len() { return "the game was drawing in one and not in the other" }
+    let names = ["shapes on screen", "ring and background", "shapes", "sparks", "score", "streak", "misses"]
+    let out = ""
+    for i in 0..std.num.min(x.len(), names.len()) {
+        if x[i] == y[i] { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(names[i])
+        if i == 0 || i > 3 { out.push(" ${x[i]} before, ${y[i]} now") }
+    }
+    out
+}
+
+/// Compare an old tape with a replay of it, and describe the first difference.
+pub fn compare(old: [u8], new: [u8]) -> Verdict {
+    let (p, q) = (tape.open(old), tape.open(new))
+    let v = Verdict { same: true, frames: 0, touches: 0, text: "" }
+    let heard = -1.0
+    while true {
+        let (m, n) = (tape.next(mut p), tape.next(mut q))
+        let .Some(a) = m else {
+            if n.is_some() { v.same = false }
+            break
+        }
+        let .Some(b) = n else {
+            v.same = false
+            v.text = "the replay stopped early"
+            break
+        }
+        if a.kind == T_FRAME {
+            v.frames += 1
+            let r = std.bytes.Reader.new(a.body)
+            let _ = r.skip(8)
+            heard = f64_in(mut r) ?? -1.0
+        }
+        if a.kind == T_TOUCH { v.touches += 1 }
+        if a.kind == b.kind && std.bytes.cmp(a.body, b.body) == std.Ordering.Equal { continue }
+        v.same = false
+        let place = "frame ${v.frames}${if heard >= 0.0 { ", song time ${std.text.fmt_f64_fixed(heard, 2)} s" } else { "" }}"
+        v.text = "first difference at $place: ${if a.kind != b.kind { "the game spoke at a different moment" } else if a.kind == T_SHOWN { frame_change(a.body, b.body) } else { "what the game asked the page to do${split_at(said(a.body), said(b.body))}" }}"
+        break
+    }
+    v
+}
+
+fn play_a_little(seed: u32, taps: u32) -> tape.Tape {
+    let a = App.new(seed)
+    a.record(seed)
+    let scene: [f32; 88] = [0.0; 88]
+    let sound: [u8; 512] = [90; 512]
+    let out: Vec<u8> = []
+    for _ in 0..200000u64 { out.push(0) }
+    for text in ["{\"on\":\"size\",\"w\":402,\"h\":874,\"top\":120,\"bottom\":800}", "{\"on\":\"init\"}", "{\"on\":\"click\",\"from\":\"lab\",\"act\":\"play\"}", "{\"on\":\"loaded\"}"] {
+        a.door_event(std.bytes.of_str(text))
+        let _ = a.door_commands(mut out)
+    }
+    for i in 0..600u64 {
+        let t = i.to_f64() / 60.0
+        let _ = a.door_frame(1000.0 + t * 1000.0, t, sound, mut scene)
+        if i % 30 == 0 && i.to_u32() < taps * 30 { a.door_touch(DOWN, 1, 200.0, 300.0, t) }
+        let _ = a.door_commands(mut out)
+    }
+    assert a.run.is_some()
+    let q = std.mem.take(mut a.rec) ?? Recorder { tape: tape.Tape.new() }
+    q.tape
+}
+
+test "a recorded run plays back the same, and a different run does not pass for it" {
+    let t = play_a_little(7, 10)
+    let .Some(again) = replay(t.view_of()) else { assert false }
+    let v = compare(t.view_of(), again.view_of())
+    assert v.same && v.frames == 600 && v.touches == 10
+    let other = play_a_little(8, 10)
+    assert !compare(t.view_of(), other.view_of()).same
+}
+
+test "junk is not a recording" {
+    assert replay(b"").is_none()
+    assert replay(b"not a tape at all").is_none()
+}
+
+test "the page behind an open rating card does not react" {
+    let a = App.new(7)
+    let scene: [f32; 88] = [0.0; 88]
+    let sound: [u8; 512] = [90; 512]
+    let press = "{\"on\":\"click\",\"from\":\"lab\",\"act\":\"play\"}"
+    for text in ["{\"on\":\"size\"}", "{\"on\":\"init\"}", press, "{\"on\":\"loaded\"}"] { a.door_event(std.bytes.of_str(text)) }
+    for i in 0..900u64 { let _ = a.door_frame(1000.0 + i.to_f64() * 16.7, i.to_f64() / 60.0, sound, mut scene) }
+    a.door_event(std.bytes.of_str("{\"on\":\"stop\"}"))
+    assert !a.card.id.is_empty()
+    let was = a.song
+    a.door_event(std.bytes.of_str("{\"on\":\"change\",\"from\":\"qk\",\"act\":\"song\",\"v\":\"3\"}"))
+    a.door_event(std.bytes.of_str("{\"on\":\"click\",\"from\":\"v\",\"act\":\"song\",\"i\":\"3\"}"))
+    assert a.song == was
+    a.door_event(std.bytes.of_str("{\"on\":\"click\",\"from\":\"rt\",\"act\":\"skip\"}"))
+    assert a.card.id.is_empty()
+}

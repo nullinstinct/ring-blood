@@ -1,0 +1,161 @@
+/// The Crossbeat shuffle and the comfort rules, ported from the earlier JavaScript version.
+namespace ring
+
+/// The Crossbeat route, in pads: right, lower right, lower left, lower right, right, upper right, right, lower right.
+pub const ROUTE: [i64; 8] = [0, 1, 2, 1, 0, -1, 0, 1]
+
+/// A beat on its way through the shuffle. `from` is the move it belongs to, -1 for a neighbour.
+@derive(Copy)
+pub struct Note { beat: Beat, fixed: bool = false, from: i64 = -1 }
+
+/// The same small random generator the browser game uses, so a seed means the same song in both.
+@derive(Copy)
+pub struct Dice { state: u32 }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> f64 {
+    d.state = d.state * 1664525u32 + 1013904223u32
+    d.state.to_f64() / 4294967296.0
+}
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 ensures { r => n == 0 || r < n } { (d.next() * n.to_f64()).floor().to_u64() }
+
+fn overlap(a: Beat, b: Beat) -> bool { b.has(a.a) || (a.both() && b.has(a.b)) }
+
+fn is_wide(b: Beat) -> bool {
+    if b.a >= 6 || b.b >= 6 { return false }
+    let gap = (b.a + 6 - b.b) % 6
+    gap >= 2 && gap <= 4
+}
+
+fn sound(notes: [Note]) -> bool {
+    for i in 0..notes.len() {
+        let b = notes[i].beat
+        if b.rest { continue }
+        if b.both() && !is_wide(b) { return false }
+        if i > 0 {
+            let p = notes[i - 1].beat
+            if !p.rest && (b.both() || p.both()) && overlap(b, p) { return false }
+        }
+        if b.kind == THROW {
+            if i + 1 >= notes.len() { return false }
+            let n = notes[i + 1].beat
+            if n.rest || n.kind == PLAIN || n.a == b.a { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+struct Step { beat: Beat, back: u64, cost: i64 }
+
+/// The cheapest change that stops doubles from landing on a pad a thumb just used.
+/// False when locked moves leave no legal answer.
+pub fn protect(mut notes: Vec<Note>) -> bool {
+    let i: u64 = 0
+    while i < notes.len() {
+        let b = notes[i].beat
+        if b.rest {
+            i += 1
+            continue
+        }
+        if !notes[i].fixed && i > 0 && notes[i - 1].beat.kind == THROW && notes[i - 1].beat.a == b.a {
+            notes[i].beat.a = if b.a == C { BL } else { opposite(b.a) }
+        }
+        if !b.both() {
+            i += 1
+            continue
+        }
+        // Walk the whole run of doubles, keeping the best way to reach each option.
+        let steps: Vec<Step> = []
+        let before = if i > 0 && !notes[i - 1].beat.rest { notes[i - 1].beat } else { Beat { a: NONE } }
+        steps.push(Step { beat: before, back: 0, cost: 0 })
+        let first = i
+        let lo: u64 = 0
+        let hi: u64 = 1
+        while i < notes.len() && !notes[i].beat.rest && notes[i].beat.both() {
+            let want = notes[i].beat
+            for o in 0..4u64 {
+                if o == 0 && !notes[i].fixed && !is_wide(want) { continue }
+                if o > 0 && notes[i].fixed { continue }
+                let pair = want
+                if o > 0 {
+                    pair.a = (o - 1).to_u8()
+                    pair.b = (o + 2).to_u8()
+                }
+                let best: Option<u64> = .None
+                for k in lo..hi {
+                    if overlap(steps[k].beat, pair) { continue }
+                    if best is .Some(j) && steps[j].cost <= steps[k].cost { continue }
+                    best = .Some(k)
+                }
+                if best is .Some(j) {
+                    let cost = steps[j].cost + if o > 0 { 1i64 } else { 0i64 }
+                    steps.push(Step { beat: pair, back: j, cost })
+                }
+            }
+            lo = hi
+            hi = steps.len()
+            i += 1
+        }
+        let chosen: Option<u64> = .None
+        for k in lo..hi {
+            if i < notes.len() && !notes[i].beat.rest && overlap(steps[k].beat, notes[i].beat) { continue }
+            if chosen is .Some(j) && steps[j].cost <= steps[k].cost { continue }
+            chosen = .Some(k)
+        }
+        let .Some(k) = chosen else { return false }
+        let j = i
+        while j > first {
+            j -= 1
+            notes[j].beat = steps[k].beat
+            k = steps[k].back
+        }
+    }
+    sound(notes)
+}
+
+/// Route every free tap and double along Crossbeat: a four-beat gesture three times, then an answer.
+pub fn shuffle(mut notes: Vec<Note>, seed: u32) -> bool {
+    if seed == 0 { return protect(mut notes) }
+    let dice = Dice { state: seed }
+    let phase: u64 = 0
+    let sign: i64 = 1
+    let spin: i64 = 0
+    for i in 0..notes.len() {
+        if i % 16 == 0 {
+            phase = dice.below(8)
+            sign = if dice.below(2) == 1 { 1 } else { -1 }
+            spin = dice.below(6).to_i64()
+        }
+        let b = notes[i].beat
+        if notes[i].fixed || b.rest || b.kind != PLAIN { continue }
+        if i > 0 && notes[i - 1].beat.kind == CATCH { continue }
+        let step = (phase + i % 4 + if i % 16 >= 12 { 4u64 } else { 0u64 }) % 8
+        let wish = turned(0, spin + sign * ROUTE[step])
+        if b.both() {
+            notes[i].beat.a = wish
+            notes[i].beat.b = opposite(wish)
+            continue
+        }
+        if b.a == C { continue }
+        for d in [0i64, sign, 0 - sign, 2, -2, 3] {
+            let pad = turned(wish, d)
+            if i > 0 && !notes[i - 1].beat.rest && notes[i - 1].beat.has(pad) { continue }
+            if i + 1 < notes.len() && notes[i + 1].beat.kind == THROW && notes[i + 1].beat.has(pad) { continue }
+            notes[i].beat.a = pad
+            break
+        }
+    }
+    protect(mut notes)
+}
+
+test "a pad never repeats into a double" {
+    let notes: Vec<Note> = [Note { beat: Beat { a: L } }, Note { beat: Beat { a: L, b: R } }, Note { beat: Beat { a: TR } }]
+    assert protect(mut notes)
+    assert !overlap(notes[0].beat, notes[1].beat) && !overlap(notes[1].beat, notes[2].beat)
+}
+
+test "locked neighbours can leave no answer" {
+    let notes: Vec<Note> = [Note { beat: Beat { a: L }, fixed: true }, Note { beat: Beat { a: L, b: R }, fixed: true }]
+    assert !protect(mut notes)
+}

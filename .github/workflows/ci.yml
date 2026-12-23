@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Blood toolchain version
+        id: blood
+        run: |
+          ver=$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            .blood/pkgs
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood.outputs.version }}-
+
+      - name: Install lld (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/toolchains/v${{ steps.blood.outputs.version }}/blood" ]; then
+            curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${{ steps.blood.outputs.version }}"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Run check.sh (guard, check, lint, test, wasm, replay, attack)
+        run: sh check.sh

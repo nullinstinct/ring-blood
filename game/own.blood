@@ -1,0 +1,133 @@
+/// Your own song: added from this device, learned by ear, and kept here.
+namespace ring
+
+/// How many songs there are: the game's own, and yours when you have added one.
+pub fn App.songs(a: App) -> u64 { SONGS.len() + if a.own.is_some() { 1 } else { 0 } }
+pub fn App.track_at(a: App, i: u64) -> Song {
+    if i >= SONGS.len() && a.own is .Some(q) { return q.song.clone() }
+    SONGS[if i < SONGS.len() { i } else { 0 }]
+}
+pub fn App.track(a: App) -> Song { a.track_at(a.song) }
+pub fn App.find_song(a: App, id: str) -> Option<u64> {
+    if a.own is .Some(q) && q.song.id == id { return .Some(SONGS.len()) }
+    song_index(id)
+}
+/// A song number from a menu, kept inside the list.
+pub fn App.pick_song(a: App, i: i64) -> u64 { std.num.clamp(i, 0, a.songs().to_i64() - 1).to_u64() }
+
+/// The page finished listening. Without a result, say so and keep whatever was there before.
+pub fn App.learned(mut a: App, move got: Option<Learned>) {
+    a.busy = IDLE
+    a.page = MENU
+    if got is .Some(q) {
+        a.message = "Added ${esc(q.song.name)} at ${bpm_text(q.song)} BPM.${if q.sure { "" } else { " Its beat was hard to follow, so circles may drift." }}"
+        a.own = .Some(move q)
+        a.song = SONGS.len()
+        a.pattern = ""
+        a.save_own()
+        a.save_menu()
+        a.tell(["keepSong"])
+    } else {
+        a.message = "No steady beat found in that song. Try another one."
+    }
+    a.show(false)
+}
+
+fn App.save_own(mut a: App) {
+    let text = if a.own is .Some(q) {
+        let s = q.song
+        let o = std.bytes.Bytes.new()
+        o.push_str("{\"id\":")
+        quote(mut o, s.id)
+        o.push_str(",\"name\":")
+        quote(mut o, s.name)
+        o.push_str(",\"bpm\":${s.bpm},\"shown\":${s.shown},\"half\":${s.half},\"lead\":${s.lead},\"length\":${s.length},\"sure\":${q.sure},\"plan\":[")
+        for i in 0..s.parts { o.push_str("${if i > 0 { "," } else { "" }}[${s.plan[i].style},${s.plan[i].bars},${s.plan[i].energy}]") }
+        o.push_str("]}")
+        text_of(o)
+    } else { "" }
+    a.tell(["store", "own", text])
+}
+
+/// Bars that fit from the first downbeat to the end, with the parts stretched or cut to match.
+fn refit(mut s: Song) {
+    s.bars = std.num.max(1i64, ((s.length - s.lead) / s.beat() / 4.0).floor().to_i64())
+    let left = s.bars
+    for i in 0..s.parts {
+        let last = i + 1 == s.parts
+        s.plan[i].bars = if last { left } else { std.num.min(left, s.plan[i].bars) }
+        left -= s.plan[i].bars
+    }
+}
+
+pub fn App.read_own(mut a: App, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    let name = c.str_or("name", "Your song")?
+    let s = Song {
+        id: c.str_or("id", "own")?, name: name.clone(), full: name.clone(), file: "own", bpm: c.f64_or("bpm", 0.0)?, shown: c.f64_or("shown", 0.0)?
+        half: c.bool_or("half", false)?, lead: c.f64_or("lead", -1.0)?, length: c.f64_or("length", 0.0)?, bars: 0, parts: 0
+        plan: [Part { style: 0, bars: 0, energy: 0 }; 16]
+    }
+    let .Some(list) = c.opt_field("plan")? else { return }
+    while list.next_elem()? is .Some(q) {
+        if s.parts == 16 { break }
+        s.plan[s.parts] = Part {
+            style: std.num.clamp(q.index(0)?.as_i64()?, 0, 3).to_u8(), bars: std.num.clamp(q.index(1)?.as_i64()?, 0, 4000), energy: std.num.clamp(q.index(2)?.as_i64()?, 0, 2)
+        }
+        s.parts += 1
+    }
+    if s.parts == 0 || !(s.bpm >= 30.0 && s.bpm <= 400.0 && s.length > 10.0 && s.length < 3600.0 && s.lead >= 0.0 && s.lead < s.length - 5.0) { return }
+    refit(mut s)
+    a.own = .Some(Learned { sure: c.bool_or("sure", false)?, song: move s })
+}
+
+/// Corrections by hand, for when the ear got it wrong.
+pub fn App.fix_own(mut a: App, act: str) {
+    let .Some(q) = std.mem.take(mut a.own) else { return }
+    let faster = act == "faster" && q.song.bpm < 130.0
+    let slower = act == "slower" && q.song.bpm >= 90.0
+    if faster || slower {
+        q.song.bpm *= if faster { 2.0 } else { 0.5 }
+        q.song.half = slower && q.song.shown > q.song.bpm * 1.5
+        if !q.song.half { q.song.shown = q.song.bpm }
+        for i in 0..q.song.parts { q.song.plan[i].bars = if faster { q.song.plan[i].bars * 2 } else { (q.song.plan[i].bars + 1) / 2 } }
+    }
+    if act == "bar" {
+        q.song.lead += q.song.beat() * if q.song.half { 0.5 } else { 1.0 }
+        if q.song.lead >= q.song.beat() * 4.0 { q.song.lead -= q.song.beat() * 4.0 }
+    }
+    refit(mut q.song)
+    a.message = if act == "bar" { "Moved the count along by one beat." } else if faster || slower { "Now counting ${num((q.song.bpm * 10.0).round() / 10.0)} beats a minute." } else { "That is as far as it goes." }
+    a.own = .Some(move q)
+    a.save_own()
+    a.show(true)
+}
+
+pub fn App.own_html(a: App) -> str {
+    let h = button("addSong", if a.own.is_some() { "＋  Swap in another song" } else { "＋  Add your own song" }, "")
+    if a.song >= SONGS.len() {
+        h.push("<details><summary>Beat feels off?</summary><p>Fix how your song is counted.</p><div class='row'>${button("slower", "Half speed", "")}${button("faster", "Double speed", "")}${button("bar", "Shift bar", "")}</div></details>")
+    }
+    h
+}
+
+test "a song kept on the device comes back the same, and halving then doubling it changes nothing" {
+    let a = App.new(1)
+    let s = SONGS[1]
+    s.id = "own-1"
+    a.own = .Some(Learned { sure: true, song: s.clone() })
+    a.save_own()
+    let b = App.new(2)
+    try { b.read_own("{\"id\":\"own-1\",\"name\":\"A\",\"bpm\":127,\"shown\":127,\"lead\":1.5,\"length\":94,\"plan\":[[0,8,0],[3,40,2]]}")? } catch { std.json.Bad { .. } => { assert false } }
+    assert b.songs() == SONGS.len() + 1
+    let was = b.track_at(SONGS.len())
+    assert was.bars == 48 && was.energy(3) == 0 && was.energy(9) == 2
+    b.fix_own("slower")
+    assert b.track_at(SONGS.len()).bars == 24
+    b.fix_own("faster")
+    let now = b.track_at(SONGS.len())
+    assert now.bars == was.bars && now.bpm == was.bpm && now.energy(9) == 2
+    try { b.read_own("{\"bpm\":0,\"plan\":[[9,-5,7]]}")? } catch { std.json.Bad { .. } => {} }
+    assert b.track_at(SONGS.len()).bpm == 127.0
+}

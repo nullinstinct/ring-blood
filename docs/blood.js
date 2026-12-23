@@ -7,7 +7,8 @@ const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches
 // ---------- Shaders ----------
 // 1. SMOKE: last frame's light, pulled round the ring and faded, with the Blood sparks added on top. Small and soft, so cheap.
 // 2. BLOOM: the smoke, shrunk and blurred.
-// 3. FINAL: the only full-sharpness pass. A glass ring that bends the smoke behind it.
+// 3. SOFT: the background, and a glass ring that bends the smoke behind it, still small.
+// 4. FINAL: the only full-sharpness pass. It stretches SOFT over the screen and adds the crisp edges.
 const HEAD=`#version 300 es
 precision highp float;
 uniform vec4 D[22]; // everything here comes from Blood, once a frame
@@ -23,6 +24,8 @@ uniform vec4 D[22]; // everything here comes from Blood, once a frame
 #define uPulse D[3].z
 #define uHurt D[3].w
 #define uScale D[4].x
+#define uPinch D[4].y // how far a pair squeezes the ring, and along which line
+#define uAxis D[4].w
 #define uDrive D[4].z
 #define uBeat D[5].y
 #define uCalm D[5].z
@@ -35,6 +38,13 @@ uniform vec4 D[22]; // everything here comes from Blood, once a frame
 #define uW1 vec3(D[9].w,D[10].xy)
 #define uW2 vec3(D[10].zw,D[11].x)
 #define uW(i) D[12+(i)]
+#define uRad D[20].x // the ring's wall: its middle and half its thickness
+#define uHalf D[20].y
+#define uSpace D[20].z // what fills the space around it: 0 nothing, 1 beam, 2 sky, 3 eclipse, 4 well, 5 swell
+#define uAim D[20].w
+#define uTo D[21].xy
+#define uPhase D[21].z
+#define uBurst D[21].w
 const float TAU=6.2831853;
 `
 const FULL='#version 300 es\nout vec2 uv;void main(){uv=vec2(gl_VertexID==1?2:0,gl_VertexID==2?2:0);gl_Position=vec4(uv*2.-1.,0,1);}'
@@ -67,37 +77,66 @@ precision highp float;in vec2 uv;out vec4 o;uniform sampler2D uTex;uniform vec2 
 void main(){vec3 c=texture(uTex,uv).rgb*.227;
   c+=(texture(uTex,uv+uStep*1.385).rgb+texture(uTex,uv-uStep*1.385).rgb)*.316;
   c+=(texture(uTex,uv+uStep*3.231).rgb+texture(uTex,uv-uStep*3.231).rgb)*.0703;o=vec4(c,1.);}`
-const FINAL=HEAD+`in vec2 uv;out vec4 o;uniform sampler2D uTex,uBloom;uniform float uDpr;
-float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+// The space around the ring. Big and soft: from the corner of your eye, small things out here are invisible.
+// Cool colours only, so nothing out here looks like a circle to tap.
+const SPACE=`vec2 squeeze(vec2 d){if(abs(uPinch)<.0005)return d;float k=1.-uPinch,c=cos(uAxis),s=sin(uAxis);vec2 q=vec2(c*d.x+s*d.y,c*d.y-s*d.x)*vec2(1./k,sqrt(k));return vec2(c*q.x-s*q.y,s*q.x+c*q.y);}
+vec3 space(vec2 c,float r){ // c and r in ring radiuses from the middle
+  vec3 sky=vec3(.35,.80,1.),far=vec3(.50,.56,1.),o=vec3(0.);
+  if(uSpace<1.5){for(int i=0;i<2;i++){float a=uTo[i];if(a>8.5)continue;float k=.16+.5*uAim;
+      if(a>7.){float x=(r-1.555)/.26;o+=sky*k*.45*exp(-x*x*2.);continue;}
+      float w=abs(mod(atan(c.y,c.x)-a+TAU*.5,TAU)-TAU*.5);float wide=abs(cos(a))>.9?1.75:1.;o+=sky*k*(1.-smoothstep(.10*wide,.52*wide,w))*smoothstep(1.05,1.2,r)*(1.-smoothstep(1.1,2.9,r));}}
+  else if(uSpace<2.5){for(int i=0;i<2;i++){float a=uTo[i];if(a>8.5)continue;
+      float l=length(c-vec2(a>7.?0.:sign(cos(a))*.904,-1.81))/1.52;o+=sky*(.12+.62*uAim)*pow(max(0.,1.-l),1.6);}}
+  else if(uSpace<3.5){float at=mix(1.34,3.33,uPhase)+.2,x=(r-at)/.24;o+=far*uAim*exp(-x*x*1.6);
+      x=(r-1.34-1.45*(1.-uBurst))/(.08+.3*uBurst);o+=vec3(.66,.70,1.)*uBurst*uBurst*.6*exp(-x*x);}
+  else if(uSpace<4.5){for(int i=1;i<8;i++){float z=(float(i)-uPhase)/7.,k=1./(1.+2.3*z);
+      float x=(length(c-vec2(0.,-.42)*(1.-k))-(uRad-uHalf)*k)/(.045*k+.006);o+=mix(uB,uL,.45)*exp(-x*x)*(.10+1.1*(1.-z))*smoothstep(0.,.12,z)*smoothstep(uRad-uHalf+.02,uRad-uHalf-.02,r);}}
+  else{float R=uRad+uHalf;for(int i=1;i<5;i++){float f=float(i),k=clamp(uPhase*4.6-f+1.,0.,1.)+uBurst*.7*(5.-f)/4.;if(k<.02)continue;
+      float x=(r-R*(1.+.12*f*min(1.,k)+.03*uBeat*k))/.075;o+=mix(uB,uL,.35)*exp(-x*x)*.62*min(1.,k)*(1.-.17*f);}}
+  return o;
+}
+`
+// The soft half of the picture, drawn small: the light behind the ring (uGlass 0) and the glass itself (uGlass 1), side by side in one texture.
+const SOFT=HEAD+SPACE+`in vec2 uv;out vec4 o;uniform sampler2D uTex,uBloom;uniform float uGlass;
 vec2 at(vec2 p){vec2 s=p/uRes;return vec2(s.x,1.-s.y);}
 void main(){
-  vec2 p=vec2(uv.x,1.-uv.y)*uRes-uShake,d=p-uC;float R=uR*uScale,L=length(d),r=L/R,px=1./(R*uDpr);
+  vec2 p=vec2(uv.x,1.-uv.y)*uRes-uShake,d=squeeze(p-uC);float R=uR*uScale,L=length(d),r=L/R;
   vec2 n=d/max(L,.001);
-  vec3 bloom=texture(uBloom,at(p)).rgb,col=(mix(uW1,uW2,uv.y)*.42+uD*.055*exp(-r*r*.16)*(.7+.5*uBeat))*(1.-.55*smoothstep(.5,2.6,r));
-  col+=texture(uTex,at(p)).rgb*(r<1.?.30:1.)+bloom*(r<1.?.35:.85);
-  col*=1.-.55*smoothstep(1.62,1.25,r)*step(1.25,r)*.6; // the ring shades what is right beside it
-  float x=(r-1.)/.29,ax=abs(x);
-  if(ax<1.1){
-    float z=sqrt(max(0.,1.-x*x)),edge=1.-z;vec3 nrm=vec3(n*x,z);
-    // Glass: look through it at the smoke from further out, more sharply toward the edges.
-    vec2 bent=p+n*R*(.30*x*ax+.16*sign(x)*edge);
-    vec3 thru=texture(uTex,at(bent+n*R*.32)).rgb*.55+texture(uBloom,at(bent)).rgb*.9;
-    float th=atan(d.y,d.x),lit=0.;
-    for(int i=0;i<8;i++){vec4 w=uW(i);if(w.w<=0.||w.z>.9)continue;vec2 v=w.xy-uC;float mid=1.-smoothstep(.2,.45,length(v)/uR),a=abs(mod(th-atan(v.y,v.x+.0001)+TAU*.5,TAU)-TAU*.5);
-      float run=a-w.z*7.;lit+=min(w.w,1.6)*exp(-w.z*5.)*mix(exp(-a*a*2.2)+.6*exp(-run*run*14.),.5,mid);} // light runs both ways round from the hit
-    vec3 g=mix(uA,uB,.22+.22*sin(th-uT*.6))*(.20+.30*z)+thru*(.30+1.1*edge);
-    float fres=pow(edge,2.2);
-    g+=mix(uD,uL,.25+.4*uPulse)*fres*(.55+.35*uBeat+.5*uDrive);
-    vec3 l1=normalize(vec3(-.42,-.72,.62)),l2=normalize(vec3(.5,.75,.45));
-    float s1=pow(max(dot(reflect(-l1,nrm),vec3(0,0,1)),0.),60.),s2=pow(max(dot(reflect(-l2,nrm),vec3(0,0,1)),0.),24.);
-    g+=uL*s1*.75+uD*s2*.35;
-    g+=mix(uD,uL,.55)*(1.-exp(-lit*.8))*(.32+.9*fres);
-    float body=smoothstep(px*1.2,-px*1.2,(ax-1.)*.29)*uShow;
-    col=mix(col,g,body);
+  if(uGlass<.5){
+    vec3 bloom=texture(uBloom,at(p)).rgb,col=(mix(uW1,uW2,uv.y)*.42+uD*.055*exp(-r*r*.16)*(.7+.5*uBeat))*(1.-.55*smoothstep(.5,2.6,r));
+    col+=texture(uTex,at(p)).rgb*(r<1.?.30:1.)+bloom*(r<1.?.35:.85);
+    col*=1.-.33*smoothstep(1.62,1.25,r); // the ring shades what is right beside it
+    if(uSpace>.5)col+=space(d/R,r)*uShow;
+    col+=vec3(.5,.05,.12)*uHurt*smoothstep(.35,1.,length((p/uRes-.5)*vec2(1.2,1.)))*.6;
+    o=vec4(col,1.);return;
+  }
+  float x=(r-uRad)/uHalf;if(abs(x)>1.15)discard;x=clamp(x,-1.,1.);
+  float ax=abs(x),z=sqrt(1.-x*x),edge=1.-z;vec3 nrm=vec3(n*x,z);
+  // Glass: look through it at the smoke from further out, more sharply toward the edges.
+  vec2 bent=p+n*R*(.30*x*ax+.16*sign(x)*edge);
+  vec3 thru=texture(uTex,at(bent+n*R*.32)).rgb*.55+texture(uBloom,at(bent)).rgb*.9;
+  float th=atan(d.y,d.x),lit=0.;
+  for(int i=0;i<8;i++){vec4 w=uW(i);if(w.w<=0.||w.z>.9)continue;vec2 v=w.xy-uC;float mid=1.-smoothstep(.2,.45,length(v)/uR),a=abs(mod(th-atan(v.y,v.x+.0001)+TAU*.5,TAU)-TAU*.5);
+    float run=a-w.z*7.;lit+=min(w.w,1.6)*exp(-w.z*5.)*mix(exp(-a*a*2.2)+.6*exp(-run*run*14.),.5,mid);} // light runs both ways round from the hit
+  vec3 g=mix(uA,uB,.22+.22*sin(th-uT*.6))*(.20+.30*z)+thru*(.30+1.1*edge);
+  vec3 l1=normalize(vec3(-.42,-.72,.62)),l2=normalize(vec3(.5,.75,.45));
+  float s1=pow(max(dot(reflect(-l1,nrm),vec3(0,0,1)),0.),60.),s2=pow(max(dot(reflect(-l2,nrm),vec3(0,0,1)),0.),24.);
+  g+=uL*s1*.75+uD*s2*.35;
+  o=vec4(g+mix(uD,uL,.55)*(1.-exp(-lit*.8))*(.32+.9*pow(edge,2.2)),1.);
+}`
+// The only pass at full sharpness: stretch the soft half over the screen, and draw what has an edge.
+const FINAL=HEAD+SPACE+`in vec2 uv;out vec4 o;uniform sampler2D uTex;uniform float uDpr;
+float hash(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+void main(){
+  vec2 d=squeeze(vec2(uv.x,1.-uv.y)*uRes-uShake-uC);float R=uR*uScale,L=length(d),ax=abs(L/R-uRad)/uHalf,px=1./(R*uDpr);
+  vec3 col=texture(uTex,vec2(uv.x*.5,uv.y)).rgb;
+  if(ax<1.03){
+    float fres=pow(1.-sqrt(max(0.,1.-ax*ax)),2.2);
+    vec3 g=texture(uTex,vec2(.5+uv.x*.5,uv.y)).rgb+mix(uD,uL,.25+.4*uPulse)*fres*(.55+.35*uBeat+.5*uDrive);
+    col=mix(col,g,smoothstep(px*1.2,-px*1.2,(ax-1.)*uHalf)*uShow);
   }
   // A hairline halo inside, breathing with the beat.
-  float h=abs(r-.56)*R;col+=uD*uShow*(.5+.6*uBeat)*(smoothstep(1.4,.3,h)*.55+exp(-h*.16)*.10);
-  col+=vec3(.5,.05,.12)*uHurt*smoothstep(.35,1.,length((p/uRes-.5)*vec2(1.2,1.)))*.6;
+  float h=abs(L-min(.56,uRad-uHalf-.065)*R);if(h<40.)col+=uD*uShow*(.5+.6*uBeat)*(smoothstep(1.4,.3,h)*.55+exp(-h*.16)*.10);
   col=col*(1.+col*.12)/(1.+col*.55); // roll off, so nothing clips to flat white
   col=max(mix(vec3(dot(col,vec3(.3,.59,.11))),col,1.28),0.); // keep the colour the soft light washes out
   o=vec4(col+(hash(gl_FragCoord.xy)-.5)/170.,1.);
@@ -157,13 +196,14 @@ function openGpu(){
   for(let i=0;i<3;i++){gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,4,gl.FLOAT,false,STRIDE*4,i*16);gl.vertexAttribDivisor(i,1)}
   gl.bindVertexArray(cloud);gl.bindBuffer(gl.ARRAY_BUFFER,sparks);gl.bufferData(gl.ARRAY_BUFFER,SPARKS*12,gl.DYNAMIC_DRAW)
   gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,12,0)
-  ring={deep,smoke:program(FULL,SMOKE),spark:program(SPARK_V,SPARK_F),blur:program(FULL,BLUR),final:program(FULL,FINAL),shapes:program(SHAPE_V,SHAPE_F),
-    light:[surface(),surface()],glow:[surface(),surface()],plain:gl.createVertexArray(),list,buffer,cloud,sparks,turn:0}
+  ring={deep,smoke:program(FULL,SMOKE),spark:program(SPARK_V,SPARK_F),blur:program(FULL,BLUR),soft:program(FULL,SOFT),final:program(FULL,FINAL),shapes:program(SHAPE_V,SHAPE_F),
+    light:[surface(),surface()],glow:[surface(),surface()],half:surface(),plain:gl.createVertexArray(),list,buffer,cloud,sparks,turn:0}
 }
 function draw(scene,shapes,count,swarm,sparks){
   const g=ring,k=Math.min(1,Math.sqrt(4.4e5/(W*H))),lw=Math.round(W*k),lh=Math.round(H*k),bw=lw>>2,bh=lh>>2
   for(const s of g.light)fitSurface(s,lw,lh)
   for(const s of g.glow)fitSurface(s,bw,bh)
+  fitSurface(g.half,W*2,H)
   const from=g.light[g.turn],to=g.light[g.turn^=1]
   const pass=(q,out,w,h,tex)=>{gl.bindFramebuffer(gl.FRAMEBUFFER,out);gl.viewport(0,0,w,h);gl.useProgram(q.p);gl.bindTexture(gl.TEXTURE_2D,tex)}
   gl.disable(gl.BLEND);gl.activeTexture(gl.TEXTURE0);gl.bindVertexArray(g.plain)
@@ -174,7 +214,11 @@ function draw(scene,shapes,count,swarm,sparks){
   pass(g.blur,g.glow[0].frame,bw,bh,to.tex);gl.uniform2f(g.blur.u('uStep'),1/bw,0);gl.drawArrays(gl.TRIANGLES,0,3)
   pass(g.blur,g.glow[1].frame,bw,bh,g.glow[0].tex);gl.uniform2f(g.blur.u('uStep'),0,1/bh);gl.drawArrays(gl.TRIANGLES,0,3)
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,g.glow[1].tex);gl.activeTexture(gl.TEXTURE0)
-  pass(g.final,null,cv.width,cv.height,to.tex);gl.uniform4fv(g.final.u('D'),scene);gl.uniform1f(g.final.u('uDpr'),D);gl.uniform1i(g.final.u('uBloom'),1);gl.drawArrays(gl.TRIANGLES,0,3)
+  pass(g.soft,g.half.frame,W,H,to.tex);gl.uniform4fv(g.soft.u('D'),scene);gl.uniform1i(g.soft.u('uBloom'),1);gl.uniform1f(g.soft.u('uGlass'),0);gl.drawArrays(gl.TRIANGLES,0,3)
+  // The glass only covers a square round the ring.
+  const R=Math.ceil(scene[8]*scene[16]*1.36),cx=scene[2]+scene[6],cy=H-scene[3]-scene[7]
+  gl.viewport(W,0,W,H);gl.enable(gl.SCISSOR_TEST);gl.scissor(W+Math.max(0,Math.floor(cx-R)),Math.max(0,Math.floor(cy-R)),2*R,2*R);gl.uniform1f(g.soft.u('uGlass'),1);gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.SCISSOR_TEST)
+  pass(g.final,null,cv.width,cv.height,g.half.tex);gl.uniform4fv(g.final.u('D'),scene);gl.uniform1f(g.final.u('uDpr'),D);gl.drawArrays(gl.TRIANGLES,0,3)
   if(!count)return
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA)
   gl.bindVertexArray(g.list);gl.bindBuffer(gl.ARRAY_BUFFER,g.buffer);gl.bufferSubData(gl.ARRAY_BUFFER,0,shapes)
@@ -193,9 +237,13 @@ cv.addEventListener('webglcontextlost',e=>{e.preventDefault();ring=null})
 cv.addEventListener('webglcontextrestored',openGpu)
 
 // ---------- Sound ----------
+let resting=0
+/** The sound engine warms a phone even in silence, so it sleeps when nothing has played for a moment. */
+function rest(ms){clearTimeout(resting);resting=setTimeout(()=>{if(!source&&audio?.state==='running')audio.suspend().catch(()=>{})},ms)}
 let audio,trim,level,source,buffer,held='',origin=0,offset=0,hush
 const spectrum=new Uint8Array(512)
 function wake(){
+  rest(30000) // cancels a sleep that is already on its way
   try{
     if(navigator.audioSession)navigator.audioSession.type='playback'
     if(!audio){
@@ -230,7 +278,7 @@ function silence(){
   const {node,gain}=source,t=audio.currentTime;source=null
   gain.gain.cancelScheduledValues(t);gain.gain.setTargetAtTime(0,t,.004)
   try{node.stop(t+.04)}catch{}
-  setTimeout(()=>gain.disconnect(),120);hush?.pause()
+  setTimeout(()=>gain.disconnect(),120);hush?.pause();rest(1500)
 }
 const limit=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error('took too long')),ms))])
 async function load(file){
@@ -243,7 +291,7 @@ async function load(file){
       buffer=await limit(audio.decodeAudioData(await limit(r.arrayBuffer(),60000)),20000);held=file
     }
     if(audio.state!=='running')await limit(audio.resume(),5000)
-    send({on:'loaded'})
+    clearTimeout(resting);send({on:'loaded'});rest(4000)
   }catch(e){send({on:'failed',v:String(e.message||e).slice(0,80)})}
 }
 
@@ -301,11 +349,12 @@ const recall=(...keys)=>{for(const k of keys){try{const v=localStorage.getItem(k
 let banner
 const DO={
   view(html,keep){const y=panel.scrollTop;panel.hidden=false;box.innerHTML=html;panel.scrollTop=keep?y:0;if(html.includes('chToast'))$('chRing')?.classList.add('flash')},
-  panel(){panel.hidden=true},
+  panel(kind){panel.hidden=true;for(const id of ['again','leave'])$(id).hidden=kind!=='quick'},
   pause(){audio?.suspend().catch(()=>{});hush?.pause()},resume(){wake()},reload(){location.reload()},
   html(id,v){const e=$(id);if(e)e.innerHTML=v},
   text(id,v){const e=$(id);if(e)e.textContent=v},
   outer(id,v){const e=$(id);if(e)e.outerHTML=v},
+  near(id){$(id)?.scrollIntoView({block:'nearest'})},flash(name){box.querySelector('.'+name)?.classList.add('flash')},
   class(id,name,on){$(id)?.classList.toggle(name,!!on)},
   able(id,on){const e=$(id);if(e)e.disabled=!on},
   live(i){i=+i;for(const e of document.querySelectorAll('#chRing .chItem')){const a=+e.dataset.i;e.classList.toggle('live',i>=a&&i<=+(e.dataset.j??a))}},
@@ -333,6 +382,28 @@ const DO={
 }
 async function reply(id,ask){let status=0,body='';try{const r=await limit(ask(),15000);status=r.status;if(r.ok)body=await r.text()}catch{}send({on:'reply',id,status,body})}
 
+// ---------- The flight recorder (open the page with ?record) ----------
+/** Everything since the page opened, packed small, for `replay` to play back. */
+async function readTape(){
+  const n=B.ring_tape(app,0,0)>>>0,p=B.blood_alloc(n,16)>>>0;B.ring_tape(app,p,n)
+  const raw=bytes(p,n).slice();B.blood_free(p,n)
+  return new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer())
+}
+function offerTape(){
+  const b=document.createElement('button');b.id='saveTape';b.textContent='Save recording'
+  b.style.cssText='position:fixed;right:12px;bottom:calc(92px + env(safe-area-inset-bottom));z-index:9999;padding:12px 16px'
+  // The share sheet needs a file ready at the moment of the tap, so a first tap packs it and a second one shares it.
+  let ready
+  b.onclick=async()=>{
+    if(!ready){b.textContent='Packing…';ready=new File([await readTape()],'ring-'+new Date().toISOString().slice(0,19).replace(/:/g,'-')+'.tape',{type:'application/octet-stream'});b.textContent='Tap to send';return}
+    const f=ready;ready=null;b.textContent='Save recording'
+    if(matchMedia('(pointer:coarse)').matches&&navigator.canShare?.({files:[f]}))return navigator.share({files:[f]}).catch(()=>{})
+    const a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),9000)
+  }
+  new MutationObserver(()=>{b.hidden=panel.hidden}).observe(panel,{attributes:true,attributeFilter:['hidden']})
+  document.body.append(b)
+}
+
 // ---------- One frame ----------
 let going=false
 function run(){if(!going){going=true;requestAnimationFrame(frame)}}
@@ -355,25 +426,28 @@ const mouse=[0,0],touch=(kind,id,x,y,at)=>{B.ring_touch(app,kind,id,x,y,heard(at
 cv.addEventListener('pointerdown',e=>{if(!e.button){e.preventDefault();touch(0,e.pointerId,e.clientX,e.clientY,e.timeStamp)}})
 for(const [name,kind] of [['pointermove',1],['pointerup',2],['pointercancel',3]])cv.addEventListener(name,e=>{mouse[0]=e.clientX;mouse[1]=e.clientY;touch(kind,e.pointerId,e.clientX,e.clientY,e.timeStamp)})
 for(const name of ['touchstart','touchmove'])cv.addEventListener(name,e=>e.preventDefault(),{passive:false})
-$('stop').onclick=()=>send({on:'stop'})
+$('stop').onclick=()=>send({on:'stop'});$('again').onclick=()=>send({on:'restart'});$('leave').onclick=()=>send({on:'leave'})
 $('points').onclick=e=>{e.currentTarget.blur();send({on:'board'})}
 const typing=()=>/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName||'')
 addEventListener('keydown',e=>{
   if(e.metaKey||e.ctrlKey||e.altKey)return
   if(panel.hidden){const i=['KeyZ','KeyX'].indexOf(e.code);if(i>=0&&!e.repeat)touch(0,1e6+i,...mouse,e.timeStamp);if(e.code==='Escape')send({on:'stop'});const k={ArrowRight:1,ArrowLeft:-1}[e.code];if(k){e.preventDefault();send({on:'look',i:String(k)})}return}
-  if(!$('chRing')||e.repeat||typing())return
+  if(e.target.id==='rtPartNote'&&e.code==='Enter'){e.preventDefault();e.target.blur()}
+  if(!$('chRing')||$('rate')||e.repeat||typing())return
   if(e.code==='Space'){e.preventDefault();document.activeElement?.blur()}
   if(/^(Space|Key[QEASDZC])$/.test(e.code))send({on:'key',from:'ch',id:e.code,t:heard(e.timeStamp)})
 })
 addEventListener('keyup',e=>{const i=['KeyZ','KeyX'].indexOf(e.code);if(i>=0&&panel.hidden)touch(2,1e6+i,...mouse,e.timeStamp)})
 box.addEventListener('click',e=>{
-  const b=e.target.closest('[data-act],[data-ch],[data-v],[data-pl]');if(!b||b.disabled)return
+  const b=e.target.closest('[data-act],[data-ch],[data-v],[data-pl],[data-rt],[data-qk]');if(!b||b.disabled)return
   if(b.tagName==='A')e.preventDefault()
-  const d=b.dataset,from=d.act?'lab':d.ch?'ch':d.v?'v':'pl',r=b.getBoundingClientRect()
-  send({on:'click',from,act:d.act||d.ch||d.v||d.pl,i:d.i||'',j:d.j||'',x:(e.clientX-r.left)/r.width})
+  const d=b.dataset,from=d.act?'lab':d.ch?'ch':d.v?'v':d.pl?'pl':d.rt?'rt':'qk',r=b.getBoundingClientRect()
+  send({on:'click',from,act:d.act||d.ch||d.v||d.pl||d.rt||d.qk,i:d.i||'',j:d.j||'',x:(e.clientX-r.left)/r.width})
 })
 const change=e=>{
   const q=e.target,d=q.dataset,slide=q.type==='range',v=q.type==='checkbox'?(q.checked?'1':''):q.value
+  if(q.id==='rtPartNote'){if(e.type==='input')send({on:'input',from:'rt',v});return}
+  if(q.id==='qkSong')return send({on:'change',from:'qk',act:'song',v})
   if(q.id==='labLink'||(e.type==='input'&&!slide))return
   if(d.cp){const o=q.parentElement.querySelector('output');if(o)o.textContent=v+(o.dataset.unit||'');send({on:e.type,from:'cp',act:d.cp,v})}
   else if(/^ch/.test(q.id))send({on:'change',from:'ch',id:q.id,v})
@@ -388,7 +462,7 @@ function fit(){
   const t=$('top'),b=$('bottom');send({on:'size',w:W,h:H,top:t.offsetTop+t.offsetHeight,bottom:b.offsetTop})
 }
 addEventListener('resize',fit)
-document.addEventListener('visibilitychange',()=>send({on:document.hidden?'hidden':'shown'}))
+document.addEventListener('visibilitychange',()=>{send({on:document.hidden?'hidden':'shown'});if(document.hidden)rest(150)})
 addEventListener('pagehide',()=>send({on:'hidden'}))
 
 ;(async()=>{
@@ -398,12 +472,15 @@ addEventListener('pagehide',()=>send({on:'hidden'}))
     B.__wasm_call_ctors?.()
     const room=n=>B.blood_alloc(n,16)>>>0
     sheet={cap:1<<18,out:room(1<<18),sound:room(512),scene:room(88*4),shapes:room(MOST*STRIDE*4),swarm:room(SPARKS*12)}
-    app=B.ring_new(crypto.getRandomValues(new Uint32Array(1))[0])
+    const recording=new URLSearchParams(location.search).has('record')
+    app=B[recording?'ring_new_recorded':'ring_new'](crypto.getRandomValues(new Uint32Array(1))[0])
+    if(recording)offerTape()
     let link='';try{if(location.hash.startsWith('#mix='))link=decodeURIComponent(location.hash.slice(5))}catch{}
     fit()
     send({on:'init',page:new URLSearchParams(location.search).get('page')||'',home:location.pathname.includes('/play/')?'../index.html':'menu.html',secure:location.protocol==='https:',calm:reduce,link,
       device:/iPhone|iPad|Android/.exec(navigator.userAgent)?.[0]||(navigator.maxTouchPoints>1?'iPad':'computer'),
       // The first visit starts from what the Lab already saved. The old saves are only read, never changed.
+      small:matchMedia('(max-width:700px)').matches,rings:recall(KEY('rings')),quick:recall(KEY('quick'),'ring-quick-v1'),
       lab:recall(KEY('lab'),'ring-mechanics-v1'),editor:recall(KEY('editor'),'ring-choreo-v1'),menu:recall(KEY('menu'),'ring-v25-1'),log:recall(KEY('log')),scores:recall(KEY('scores')),look:recall(KEY('look')),own:recall(KEY('own'))})
     const check=()=>{if(!document.hidden&&panel.hidden===false)send({on:'check'})}
     check();setInterval(check,30000);document.addEventListener('visibilitychange',check)

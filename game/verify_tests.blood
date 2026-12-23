@@ -1,0 +1,57 @@
+/// Rules checked against random input with Blood's `verify`. A failure is shrunk to the smallest case that still
+/// breaks, and prints a `bt1_` token: put it in `replay:` to run that one case again.
+namespace ring
+
+fn any_move(mut t: std.Tape) -> Move {
+    let m = Move.fresh((t.pick(KINDS)).to_u8())
+    if t.pick(2) == 1 { m.a = t.pick(7).to_u8() }
+    if t.pick(2) == 1 { m.n = 1 + t.pick(8).to_i64() }
+    m.left = t.pick(2) == 1
+    m.slow = t.pick(2) == 1
+    m
+}
+
+/// Can this chart be played and drawn? Every circle has a real pad, and everything that needs a next beat has one.
+fn playable(chart: [Event]) -> bool {
+    let n = chart.len()
+    for i in 0..n {
+        let e = chart[i]
+        if e.rest { continue }
+        if e.a > C || (e.both() && e.b > C) { return false }
+        if e.kind == THROW && i + 1 == n { return false }
+    }
+    true
+}
+
+test "any moves, laid anywhere in any song, leave a chart that can be played" {
+    verify.property(name: "lay", seed: 22, trials: 400) { mut t =>
+        let song = SONGS[t.pick(SONGS.len())]
+        let tune: [i64; 26] = [0; 26]
+        let chart = lab_chart(song, tune, t.pick(2) == 1)
+        let seq: Vec<Move> = []
+        for _ in 0..1 + t.pick(6) { seq.push(any_move(mut t)) }
+        // Mostly near the end, where moves get cut off.
+        let back = t.pick(if t.pick(4) == 0 { chart.len() } else { 24 }) + 1
+        let how = Style { land: t.pick(4).to_i64() - 1, pace: t.pick(2) == 1, holds: t.pick(2) == 1, echoes: t.pick(2) == 1 }
+        lay_moves(mut chart, song, seq, (chart.len() - back).to_i64() * 2, 2.0, how)
+        playable(chart)
+    }
+}
+
+test "a damaged recording is refused or replayed, and never crashes" {
+    let a = App.new(7)
+    a.record(7)
+    let scene: [f32; 88] = [0.0; 88]
+    let sound: [u8; 512] = [90; 512]
+    for text in ["{\"on\":\"size\"}", "{\"on\":\"init\"}", "{\"on\":\"click\",\"from\":\"lab\",\"act\":\"play\"}", "{\"on\":\"loaded\"}"] { a.door_event(std.bytes.of_str(text)) }
+    for i in 0..60u64 { let _ = a.door_frame(1000.0 + i.to_f64() * 16.7, i.to_f64() / 60.0, sound, mut scene) }
+    let whole = if std.mem.take(mut a.rec) is .Some(q) { q.tape.view_of().to_vec() } else { Vec<u8>.new() }
+    assert replay(whole).is_some()
+    verify.property(name: "damage", seed: 5, trials: 40) { mut t =>
+        let bad: Vec<u8> = whole.clone()
+        for _ in 0..1 + t.pick(4) { bad[t.pick(whole.len())] = t.pick(256).to_u8() }
+        if t.pick(3) == 0 { bad.truncate(t.pick(whole.len())) }
+        let _ = replay(bad)
+        true
+    }
+}

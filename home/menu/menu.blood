@@ -1,0 +1,96 @@
+/// The homepage is the ring itself: Play in the middle, the other pages as circles on the rim.
+namespace menu
+
+const PAGES: [(str, str); 5] = [
+    ("Rings", "echoes"), ("Simple Lab", "shuffle"), ("Instrument v25", "original"), ("Mechanics Lab", "original"), ("Mechanics", "practice"),
+]
+const RIM: f32 = 148.0
+const PAD: f32 = 116.0
+const BAND: f32 = 30.0
+const HEART: f32 = 128.0
+
+@derive(Eq, Copy)
+enum Msg { Pressed }
+
+/// `out` turns true after the first frame, so the circles spring from the middle to the rim.
+@derive(Copy)
+struct Model { out: bool = false }
+
+fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+fn faint(rgb: u32, a: f32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, a)) }
+
+/// One circle of width `d` centred on (x, y).
+fn circle(mut v: ui.View<Msg>, key: str, x: f32, y: f32, d: f32, look: ui.Style) {
+    let style = v.style(look)
+    v.col(key, ui.Box { pad: ui.Insets { left: x - d / 2.0, top: y - d / 2.0 }, h: .Fill }, { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: d }, h: .Fixed { pt: d }, style })
+    })
+}
+
+fn button(mut v: ui.View<Msg>, name: str, x: f32, y: f32, d: f32, look: ui.Style) {
+    let style = v.style(look)
+    v.col(name, ui.Box { pad: ui.Insets { left: x - d / 2.0, top: y - d / 2.0 }, h: .Fill }, { mut v =>
+        v.button_box("button", name, .Fixed { pt: d }, .Fixed { pt: d }, style, Msg.Pressed)
+    })
+}
+
+fn words(mut v: ui.View<Msg>, key: str, text: str, x: f32, y: f32, w: f32, size: f32, face: u8, color: Option<ui.Color>) {
+    let style = v.style(ui.Style { color, font: ui.Font { size_pt: size, face, align: .Center, explicit_face: true } })
+    v.col(key, ui.Box { pad: ui.Insets { left: x - w / 2.0, top: y - size }, h: .Fill }, { mut v =>
+        v.col("line", ui.Box { w: .Fixed { pt: w }, align: .Center }, { mut v => v.text("text", text, style) })
+    })
+}
+
+/// How far page `i` sits from the middle, as (x, y) on a circle of radius 1. The first is at the top.
+fn seat(i: u64) -> (f32, f32) {
+    let a = i.to_f64() * std.f64.TAU / PAGES.len().to_f64() - std.f64.PI / 2.0
+    (std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32())
+}
+
+/// Everything is laid out for a 440-point phone, then scaled to the space there is.
+fn scale(vp: ui.Size) -> f32 { std.num.min(1.35, std.num.min(vp.w / 430.0, vp.h / 430.0)) }
+
+fn draw(m: Model, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let k = scale(vp)
+    let (cx, cy) = (vp.w / 2.0, vp.h / 2.0)
+    let out = v.spring("out", if m.out { 1.0 } else { 0.0 }, ui.motion.POP)
+    let rim = RIM * k * (0.35 + 0.65 * out)
+    v.stack("ring", ui.Box { h: .Fill }, { mut v =>
+        // The band the circles sit on, darker towards the middle like the inside of the game's ring.
+        for i in 0u64..4 {
+            circle(mut v, "glow${i}", cx, cy, (rim * 2.0 + (BAND + 58.0 - i.to_f32() * 16.0) * k), ui.Style { corners: .Circle, bg: faint(0xE01B35, 0.035) })
+        }
+        circle(mut v, "band", cx, cy, rim * 2.0 + BAND * k, ui.Style {
+            corners: .Circle
+            gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0xD31F38, 1.0), to: ui.Color.from_rgb(0x5C0815, 1.0), vertical: true })
+        })
+        circle(mut v, "well", cx, cy, rim * 2.0 - BAND * k, ui.Style { corners: .Circle, bg: ink(0x16050A), border: ink(0x3D0811), border_w: 2.0 * k })
+        circle(mut v, "echo", cx, cy, (HEART + 34.0) * k * out, ui.Style { corners: .Circle, bg: faint(0xFF3B50, 0.06), border: faint(0xFF5A6C, 0.35), border_w: 1.5 * k })
+        button(mut v, "Play", cx, cy, HEART * k, ui.Style {
+            corners: .Circle, bg: ink(0xE3203A), hover_bg: ink(0xF23A52), pressed_bg: ink(0xFF6677), border: ink(0xFF8A96), border_w: 2.0 * k, color: ink(0xFFFFFF)
+            font: ui.Font { size_pt: 32.0 * k, face: ui.FACE_BOLD, align: .Center, explicit_face: true }
+        })
+        for i in 0u64..PAGES.len() {
+            let (x, y) = seat(i)
+            let (name, about) = PAGES[i]
+            let (px, py) = (cx + x * rim, cy + y * rim)
+            button(mut v, name, px, py, PAD * k, ui.Style {
+                corners: .Circle, bg: ink(0x2A0910), hover_bg: ink(0x43101B), pressed_bg: ink(0x7A1626), border: ink(0xFF4D5E), border_w: 2.5 * k, color: ink(0xFFFFFF)
+                font: ui.Font { size_pt: 13.2 * k, face: ui.FACE_BOLD, align: .Center, explicit_face: true }
+            })
+            words(mut v, "about${i}", about, px, py + 27.0 * k, PAD * k, 12.0 * k, ui.FACE_MEDIUM, ink(0xFFA9B1))
+        }
+    })
+}
+
+fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
+
+test "neighbouring circles never touch, and all fit a narrow phone" {
+    for i in 0u64..PAGES.len() {
+        let (a, b) = (seat(i), seat((i + 1) % PAGES.len()))
+        assert std.f64.hypot((a.0 - b.0).to_f64(), (a.1 - b.1).to_f64()) * RIM.to_f64() > PAD.to_f64() + 20.0
+    }
+    assert (RIM + PAD / 2.0) * 2.0 * scale(ui.Size { w: 320.0, h: 500.0 }) < 320.0
+    assert RIM > (HEART + PAD) / 2.0 + 16.0
+}
