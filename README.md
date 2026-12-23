@@ -28,6 +28,12 @@ sh check.sh
 node game/tools/scores.cjs
 ```
 
+## Sharing plays
+
+Off unless you say yes. After you rate a play, the game asks once if it may share rated plays. A shared play holds your rating, the song and its map, how early or late you tapped, and phone or computer. It never holds your name, your notes or your own songs. The song menu can stop sharing and delete everything you sent.
+
+The server in `server/` reads each play with the same Blood code that wrote it (`plays/`) and refuses anything else. In the report (`crowd/`) each player has one vote, however much they send.
+
 ## The tools around it
 
 Also written in Blood, and possibly more useful to you than the game. Measured on an M1 Pro with Blood 0.0.19.

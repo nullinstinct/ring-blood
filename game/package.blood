@@ -5,7 +5,7 @@ Package {
     src: "."
     entry: "ring.main"
     caps: []
-    deps: [Dep { name: "pages", source: .Path { path: "../pages" } }, Dep { name: "tape", source: .Path { path: "../tape" } }]
+    deps: [Dep { name: "pages", source: .Path { path: "../pages" } }, Dep { name: "plays", source: .Path { path: "../plays" } }, Dep { name: "tape", source: .Path { path: "../tape" } }]
     test_deps: [Dep { name: "verify", source: .Blood }]
     test_caps: []
     ffi: Ffi { symbols: ["ring_*"] }

@@ -1,4 +1,5 @@
 // Local test server for the page in web/, ring.wasm and the songs. `node game/tools/serve.cjs [port] [host] [--private]`
+// PLAYS=address, in the environment, is where shared plays go. Without it, sharing is off here.
 // --private plays the personal songs instead. It needs the build that private/serve.sh makes.
 const http = require('http'),
   fs = require('fs'),
@@ -40,6 +41,9 @@ http
       'Content-Type': type[path.extname(at)] || 'application/octet-stream',
       'Cache-Control': 'no-store',
     })
+    if (name === 'blood.html') {
+      return r.end(fs.readFileSync(at, 'utf8').replace(/data-plays="[^"]*"/, `data-plays="${process.env.PLAYS || ''}"`))
+    }
     fs.createReadStream(at).pipe(r)
   })
   .listen(+port, host, () => console.log(`http://${host}:${port}`))

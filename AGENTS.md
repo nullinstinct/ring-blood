@@ -18,6 +18,9 @@ node game/tools/serve.cjs   # play it at http://127.0.0.1:8191
 
 | Path | Holds |
 |---|---|
+| `plays/` | what a shared play is, and the one-vote-each count. The game, the server and the report all use it |
+| `server/` | keeps shared plays, on Cloudflare. `sh server/build.sh` tests it. Songs added to the public game go in `plays.SONGS` too |
+| `crowd/` | the report on shared plays. People read it; it never changes a map by itself |
 | `pages/` | every page, its address and its circle on the front page. Never write an address anywhere else |
 | `game/` | the game, namespace `ring`. `app` handles events, `play` judges taps, `draw` makes the numbers for the GPU |
 | `game/web/` | the browser side: sound, touch, storage, shaders |

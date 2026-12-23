@@ -230,14 +230,14 @@ pub fn Sheet.glides(mut o: Sheet, s: Stage, mut r: Run) -> str {
 @derive(Eq)
 pub struct Word { text: str = "", ink: u8 = 0, pad: u8 = C, size: i64 = 0 }
 
-fn slide_run(seq: [Move], holds: bool) -> Run {
+priv fn slide_run(seq: [Move], holds: bool) -> Run {
     let song = SONGS[0]
     let chart: Vec<Event> = []
     for i in 0..song.beats() { chart.push(Event { a: C, rest: true }) }
     lay_moves(mut chart, song, seq, 16, 2.0, Style { holds })
     Run.begin(song, DEFAULT_TUNE, move chart, 1, 0.0, .Some((16, 16 + 2 * beats_in(seq))), 0)
 }
-fn play_out(mut r: Run, skill: u64) -> Stage {
+priv fn play_out(mut r: Run, skill: u64) -> Stage {
     let s = Stage.fresh(3)
     let b = Bot { skill, dice: Dice { state: 9 } }
     let now: f64 = 0.0

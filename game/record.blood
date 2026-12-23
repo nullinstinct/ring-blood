@@ -232,7 +232,7 @@ pub fn compare(old: [u8], new: [u8]) -> Verdict {
     v
 }
 
-fn play_a_little(seed: u32, taps: u32) -> tape.Tape {
+priv fn play_a_little(seed: u32, taps: u32) -> tape.Tape {
     let a = App.new(seed)
     a.record(seed)
     let scene: [f32; 88] = [0.0; 88]

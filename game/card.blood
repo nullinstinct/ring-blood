@@ -281,7 +281,7 @@ pub fn App.waiting_html(a: App) -> str {
     let n: u64 = 0
     for e in a.log.entries { if e.sent != e.rev && !e.slim { n += 1 } }
     if n == 0 || a.log.sync.is_empty() || a.log.sync.starts_with("All plays") { return "" }
-    if !pages.SERVER { return "Your plays stay on this device." }
+    if !pages.SERVER { return if a.share.open { "" } else { "Your plays stay on this device." } }
     let what = if a.log.sync.starts_with("Pair") { "Pair this browser from the playtime dashboard on your Mac, then reopen this page." } else if a.log.sync.starts_with("Sign") { "Sign in again to send them." } else { "They send once the server is reachable." }
     "<b>${n} play${if n == 1 { " is" } else { "s are" }} only on this device.</b> ${what}"
 }
@@ -305,6 +305,7 @@ fn App.card_body(a: App, c: Card) -> str {
             h.push("<div class='rtVs'><small>Better than the one before? ${esc(a.log.entries[k].label)}</small><div>${rt("vs", 1, "That one", e.pick == 1)}${rt("vs", 2, "Same", e.pick == 2)}${rt("vs", 3, "This one", e.pick == 3)}</div></div>")
         }
     }
+    if v > 0 { h.push("<section class='shAsk' id='shAsk'>${a.sharing_ask()}</section>") }
     if c.past.parts.is_empty() { return h }
     h.push("<h2>Which parts?</h2><p>Tap one to play it, watch it or rate it. Stretch it to hear how parts flow.</p><div class='rtParts'>")
     let section: i64 = -1
@@ -422,6 +423,13 @@ pub fn App.open_card(mut a: App, id: str) {
     a.card = Card { id: id.clone(), past: move p }
 }
 
+/// Done rating: this play may go out now.
+fn App.finish_card(mut a: App) {
+    let id = a.card.id.clone()
+    a.close_card()
+    a.share_play(id)
+}
+
 fn App.close_card(mut a: App) {
     a.stop_again()
     a.card = Card {}
@@ -514,15 +522,15 @@ pub fn App.card_event(mut a: App, e: Event2) {
                 a.log.entries[k].skip = true
                 a.save_log()
             }
-            a.close_card()
+            a.finish_card()
             a.show(false)
         }
         "again" => {
-            a.close_card()
+            a.finish_card()
             a.play_encore()
         }
         "next" => {
-            a.close_card()
+            a.finish_card()
             if a.page == pages.Page.Drills { a.play_drill(((a.drill ?? 0u64) + 1) % 12) } else if a.page == pages.Page.Rings { a.next_ring() } else if a.page == pages.Page.Quick { if a.quick_shuffle() { a.quick_play() } else { a.show(false) } } else {
                 a.roll_now(if a.ed.made.action == "whole" { WHOLE } else { SHUFFLE })
                 a.play_sequence()

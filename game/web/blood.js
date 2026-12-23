@@ -371,6 +371,8 @@ const DO={
   after(ms,id){setTimeout(()=>send({on:'timer',id}),+ms)},
   get(url,id){reply(id,()=>fetch(url,{cache:'no-store'}))},
   post(url,body,id){reply(id,()=>fetch('/'+url,{method:'POST',headers:{'Content-Type':'application/json'},body}))},
+  // Shared plays go to their own server, with nothing about this page or browser that it does not need.
+  mail(path,body,id){reply(id,()=>fetch(document.documentElement.dataset.plays+path,{method:'POST',body,credentials:'omit',referrerPolicy:'no-referrer'}))},
   share(mix){const url=location.href.split('#')[0]+'#mix='+mix,e=$('labLink');if(e){e.hidden=false;e.value=url;e.select()}
     navigator.clipboard?.writeText(url).then(()=>DO.text('labMessage','Mix link copied.'),()=>DO.text('labMessage','Copy the link below.'))},
   unlink(){history.replaceState(null,'',location.pathname+location.search)},
@@ -439,10 +441,10 @@ addEventListener('keydown',e=>{
 })
 addEventListener('keyup',e=>{const i=['KeyZ','KeyX'].indexOf(e.code);if(i>=0&&panel.hidden)touch(2,1e6+i,...mouse,e.timeStamp)})
 box.addEventListener('click',e=>{
-  const b=e.target.closest('[data-act],[data-ch],[data-v],[data-pl],[data-rt],[data-qk]');if(!b||b.disabled)return
+  const b=e.target.closest('[data-act],[data-ch],[data-v],[data-pl],[data-rt],[data-sh],[data-qk]');if(!b||b.disabled)return
   if(b.tagName==='A')e.preventDefault()
-  const d=b.dataset,from=d.act?'lab':d.ch?'ch':d.v?'v':d.pl?'pl':d.rt?'rt':'qk',r=b.getBoundingClientRect()
-  send({on:'click',from,act:d.act||d.ch||d.v||d.pl||d.rt||d.qk,i:d.i||'',j:d.j||'',x:(e.clientX-r.left)/r.width})
+  const d=b.dataset,from=d.act?'lab':d.ch?'ch':d.v?'v':d.pl?'pl':d.rt?'rt':d.sh?'sh':'qk',r=b.getBoundingClientRect()
+  send({on:'click',from,act:d.act||d.ch||d.v||d.pl||d.rt||d.sh||d.qk,i:d.i||'',j:d.j||'',x:(e.clientX-r.left)/r.width})
 })
 const change=e=>{
   const q=e.target,d=q.dataset,slide=q.type==='range',v=q.type==='checkbox'?(q.checked?'1':''):q.value
@@ -481,7 +483,7 @@ addEventListener('pagehide',()=>send({on:'hidden'}))
       device:/iPhone|iPad|Android/.exec(navigator.userAgent)?.[0]||(navigator.maxTouchPoints>1?'iPad':'computer'),
       // The first visit starts from what the Lab already saved. The old saves are only read, never changed.
       small:matchMedia('(max-width:700px)').matches,rings:recall(KEY('rings')),quick:recall(KEY('quick'),'ring-quick-v1'),
-      lab:recall(KEY('lab'),'ring-mechanics-v1'),editor:recall(KEY('editor'),'ring-choreo-v1'),menu:recall(KEY('menu'),'ring-v25-1'),log:recall(KEY('log')),scores:recall(KEY('scores')),look:recall(KEY('look')),own:recall(KEY('own'))})
+      lab:recall(KEY('lab'),'ring-mechanics-v1'),editor:recall(KEY('editor'),'ring-choreo-v1'),menu:recall(KEY('menu'),'ring-v25-1'),log:recall(KEY('log')),scores:recall(KEY('scores')),look:recall(KEY('look')),own:recall(KEY('own')),share:recall(KEY('share')),plays:document.documentElement.dataset.plays})
     const check=()=>{if(!document.hidden&&panel.hidden===false)send({on:'check'})}
     check();setInterval(check,30000);document.addEventListener('visibilitychange',check)
   }catch(e){console.error(e);box.innerHTML='<h1>Ring could not open</h1><p></p><button onclick="location.reload()">Try again</button>';box.querySelector('p').textContent=String(e.message||e)}

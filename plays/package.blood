@@ -1,0 +1,9 @@
+/// A play as it is shared: a few numbers about the map, the taps and the rating. Never a name, a note or a player's own song.
+/// The game writes it and the server reads it with this same code, so what does not fit here cannot be sent or stored.
+Package {
+    name: "plays"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: []
+}
