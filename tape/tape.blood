@@ -1,0 +1,81 @@
+/// Tapes. A tape is a header and then notes; each note is a kind, a length and that many bytes.
+/// To check a program, run it again on the notes of an old tape while it writes a new one, and compare the two.
+namespace tape
+
+const MAGIC: [u8; 6] = b"BTAPE1"
+
+pub struct Tape { data: std.bytes.Writer }
+
+pub fn Tape.new() -> Tape {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(MAGIC)
+    Tape { data: move w }
+}
+
+pub fn Tape.add(mut t: Tape, kind: u8, body: [u8]) {
+    t.data.push_u8(kind)
+    t.data.push_u32_le(body.len().to_u32())
+    t.data.push_bytes(body)
+}
+
+pub fn Tape.view_of(t: Tape) -> [u8] { t.data.view_of() }
+
+/// One note, borrowed from the tape it was read from.
+@derive(Copy)
+pub struct Note { kind: u8, body: [u8] }
+
+/// Whether these bytes start like a tape.
+pub fn is_tape(data: [u8]) -> bool { data.len() >= 6 && std.bytes.cmp(data[0..6], MAGIC) == std.Ordering.Equal }
+
+/// A reader standing at the first note.
+pub fn open(data: [u8]) -> std.bytes.Reader {
+    let r = std.bytes.Reader.new(data)
+    let _ = r.skip(6)
+    r
+}
+
+/// The next note, or nothing at the end. A note cut short counts as the end.
+pub fn next(mut r: std.bytes.Reader) -> Option<Note> {
+    let kind = r.u8()?
+    let n = r.u32_le()?
+    let body = r.take(n.to_u64())?
+    .Some(Note { kind, body })
+}
+
+/// Mix one more number into a fingerprint. Fast, and meant for spotting changes, not for security.
+@inline
+pub fn mix(h: u64, x: u64) -> u64 { std.hash.wymix(h ^ x ^ 0xa0761d6478bd642f, 0xe7037ed1a0b428db) }
+
+/// A fingerprint of a list of numbers, down to the last bit.
+pub fn print_f32(data: [f32]) -> u64 {
+    let h = mix(1, data.len())
+    for i in 0..data.len() { h = mix(h, data[i].to_bits().to_u64()) }
+    h
+}
+
+test "notes come back in order, and a cut tape just ends early" {
+    let t = Tape.new()
+    t.add(1, b"hello")
+    t.add(2, b"")
+    t.add(3, b"bye")
+    let d = t.view_of()
+    assert is_tape(d)
+    let r = open(d)
+    let .Some(a) = next(mut r) else { assert false }
+    assert a.kind == 1 && a.body.len() == 5
+    let .Some(b) = next(mut r) else { assert false }
+    assert b.kind == 2 && b.body.len() == 0
+    let .Some(c) = next(mut r) else { assert false }
+    assert c.kind == 3 && c.body[0] == 98
+    assert next(mut r).is_none()
+    let short = open(d[0..d.len() - 1])
+    let _ = next(mut short)
+    let _ = next(mut short)
+    assert next(mut short).is_none()
+}
+
+test "one changed bit changes the fingerprint, and so does the order" {
+    assert print_f32([1.0, 2.0]) != print_f32([2.0, 1.0])
+    assert print_f32([0.0]) != print_f32([-0.0])
+    assert print_f32([0.0]) != print_f32([0.0, 0.0])
+}

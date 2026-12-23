@@ -1,0 +1,87 @@
+/// Echoes: a double that lands again on the next beat, on the same two circles. The first beat of a drop gets two of them.
+/// They replace plain taps, so no beat is added, and grips, holds and slides are never cut into.
+namespace ring
+
+/// A plain tap an echo may replace. Like the landing doubles, an echo may take over the start of a tap pattern.
+fn spare(e: Event) -> bool { single(e) && e.look != SLIDE && e.look != GRIP && e.hold == 0 && !e.slow && e.fill == 0.0 && !e.flow && !e.paused }
+fn shares(a: Event, b: Event) -> bool { !a.rest && !b.rest && (a.a == b.a || a.a == b.b || (a.b != NONE && (a.b == b.a || a.b == b.b))) }
+
+/// The tap after an echo must be on a circle no thumb just used. Moves it if it may be moved. False when it may not.
+fn make_room(mut ev: Vec<Event>, i: u64, e: Event) -> bool {
+    if !shares(ev[i], e) { return true }
+    if !spare(ev[i]) { return false }
+    for p in [C, TR, BR, L, R, TL, BL] {
+        if e.a == p || e.b == p || (i + 1 < ev.len() && !ev[i + 1].rest && (ev[i + 1].a == p || ev[i + 1].b == p || ev[i + 1].half == p)) { continue }
+        ev[i].a = p
+        return true
+    }
+    false
+}
+
+pub fn add_echoes(mut ev: Vec<Event>, song: Song, base: i64) {
+    let i: u64 = 0
+    while i < ev.len() {
+        let e = ev[i]
+        let at = base + i.to_i64()
+        i += 1
+        if e.rest || !e.both() || e.kind != PLAIN || e.half != NONE || e.hold > 0 || song.pre_drop(at / 4) { continue }
+        // Already an echo, or about to be one.
+        if i > 1 && shares(ev[i - 2], e) || i < ev.len() && shares(ev[i], e) { continue }
+        let more: u64 = if song.opens(at) { 2 } else { 1 }
+        while more > 0 {
+            more -= 1
+            let here = base + i.to_i64()
+            if i + 1 >= ev.len() || !spare(ev[i]) || song.pre_drop(here / 4) || song.opens(here) || !make_room(mut ev, i + 1, e) { break }
+            ev[i].a = e.a
+            ev[i].b = e.b
+            ev[i].power = e.power
+            ev[i].look = DOUBLE
+            ev[i].run = e.run
+            ev[i].of = e.of
+            ev[i].styled = e.styled
+            i += 1
+        }
+    }
+}
+
+/// The Lab's own chart for a song.
+pub fn lab_chart(song: Song, t: [i64; 26], echoes: bool) -> Vec<Event> {
+    let chart = compose(song, t)
+    if echoes { add_echoes(mut chart, song, 0) }
+    chart
+}
+
+test "echoes keep the comfort rule in every song and in a hundred maps, and touch nothing else" {
+    let echoed: u64 = 0
+    for song in SONGS {
+        let pairs: Vec<(Vec<Event>, Vec<Event>)> = [(lab_chart(song, DEFAULT_TUNE, false), lab_chart(song, DEFAULT_TUNE, true))]
+        for seed in 1..9u32 {
+            let .Some(r) = roll(WHOLE, seed, song, Draft { fill: 2.0 }, []) else { continue }
+            for pace in [false, true] {
+                let how = Style { land: 2, pace, holds: true }
+                pairs.push((played(song, r.seq, 0, 2.0, how), played(song, r.seq, 0, 2.0, Style { echoes: true, ..how })))
+            }
+        }
+        for (old, new) in pairs {
+            assert old.len() == new.len()
+            let row: u64 = 1
+            for i in 0..new.len() {
+                let (a, b) = (old[i], new[i])
+                assert a.rest == b.rest && a.kind == b.kind && a.half == b.half && a.hold == b.hold && a.slow == b.slow
+                let same = i > 0 && b.both() && !new[i - 1].rest && new[i - 1].a == b.a && new[i - 1].b == b.b
+                row = if same { row + 1 } else { 1 }
+                assert row <= 3
+                if a.a == b.a && a.b == b.b { continue }
+                assert spare(a)
+                if b.both() {
+                    echoed += 1
+                    assert same && !song.pre_drop(i.to_i64() / 4)
+                    if row == 3 { assert song.opens(i.to_i64() - 2) }
+                }
+                // Where an echo ends, or a tap was moved to make room, no thumb is asked back at once.
+                if i + 1 < new.len() && !(b.both() && new[i + 1].both() && new[i + 1].a == b.a) { assert !shares(b, new[i + 1]) }
+            }
+        }
+    }
+    assert echoed > 500
+}

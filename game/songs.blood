@@ -1,0 +1,38 @@
+/// Everything about the songs: the three Creative Commons tracks that ship with the game, and nothing else.
+namespace ring
+
+pub const SONG_COUNT: i64 = 3
+
+pub const SONGS: [Song; 3] = [
+    Song {
+        id: "paris-cc", name: "Paris", full: "Paris · Tech House", file: "auto/paris"
+        bpm: 127.0, shown: 127.0, half: false, lead: 0.01587910519482952, length: 179.5276, bars: 94, parts: 16
+        plan: [Part { style: 1, bars: 8, energy: 1 }, Part { style: 0, bars: 8, energy: 0 }, Part { style: 0, bars: 4, energy: 0 }, Part { style: 2, bars: 4, energy: 1 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 4, energy: 2 }, Part { style: 1, bars: 4, energy: 1 }, Part { style: 2, bars: 4, energy: 0 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 0, bars: 8, energy: 0 }, Part { style: 0, bars: 8, energy: 0 }, Part { style: 2, bars: 4, energy: 1 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 4, energy: 2 }, Part { style: 1, bars: 2, energy: 1 }]
+    }
+    Song {
+        id: "thinkaboutit-cc", name: "Think About It", full: "Think About It · DnB", file: "auto/thinkaboutit"
+        bpm: 87.0, shown: 174.0, half: true, lead: 0.003973185750637613, length: 169.6552, bars: 61, parts: 9
+        plan: [Part { style: 0, bars: 6, energy: 0 }, Part { style: 2, bars: 2, energy: 0 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 1, bars: 8, energy: 1 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 4, energy: 2 }, Part { style: 1, bars: 9, energy: 1 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }]
+    }
+    Song {
+        id: "doyouright-cc", name: "Do You Right", full: "Do You Right · Electronic", file: "auto/doyouright"
+        bpm: 100.0, shown: 100.0, half: false, lead: 1.9160559592353126, length: 207.5481, bars: 85, parts: 14
+        plan: [Part { style: 0, bars: 8, energy: 0 }, Part { style: 0, bars: 8, energy: 0 }, Part { style: 0, bars: 8, energy: 0 }, Part { style: 2, bars: 4, energy: 0 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 1, bars: 4, energy: 1 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 4, energy: 2 }, Part { style: 1, bars: 4, energy: 1 }, Part { style: 3, bars: 8, energy: 2 }, Part { style: 3, bars: 4, energy: 2 }, Part { style: 0, bars: 1, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }, Part { style: 0, bars: 0, energy: 0 }]
+    }
+]
+
+/// Songs whose rallies were placed by hand. None of these.
+pub const HAND_MADE: [str; 0] = []
+
+/// Links the Creative Commons song licences ask for.
+pub const CREDITS: [(str, str, str); 3] = [
+    ("https://audius.co/CandyFlipRecords/michaelbm-chile-mx-frank-salassi-paris", "Paris (CC BY-ND)", "MichaelBM, Chile (MX) &amp; Frank Salassi")
+    ("https://audius.co/broeybeats/think-about-it", "Think About It (CC BY-NC-SA)", "Broey.")
+    ("https://audius.co/madjinbea/do-you-right-87980", "Do You Right (CC BY-ND)", "Madjin Bea")
+]
+
+/// Double echoes: wide pairs that come two or three times in a row. None in the two bars before the drop at beat 112, so the drop's own triple lands.
+pub const RING_MAP: [(str, str, i64, str); 2] = [
+    ("Double echoes", "paris-cc", 80, "C L+R L+R C C TL+BR TL+BR C C L+R L+R C BL+TR BL+TR C - C L+R L+R C C BL+TR BL+TR C C C TL TR C C C - L+R L+R L+R C C TL+BR TL+BR C L L R R BL+TR BL+TR C C L+R L+R L+R C C BL+TR BL+TR C TL TL TR TR L+R L+R C - C L+R L+R C TL+BR TL+BR TL+BR C L L R R BL+TR BL+TR BL+TR C C L+R L+R C TL+BR TL+BR C C BL+TR BL+TR C C L+R L+R L+R -")
+    ("Multi-taps", "paris-cc", 80, "C - L L R - C C TL TR R R C - L - R - TL TL C - L L TR L R - C C C - L+R C C TL TR R R R C L L BL BR C C - L+R C C TR TL L L L C R R BR BL C C C TL TR C C R BL TL - L L L C R R R C L+R C C TL TR L L L C TR R R R TL C C")
+]

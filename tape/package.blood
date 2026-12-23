@@ -1,0 +1,8 @@
+/// A list of everything that went into a program and a fingerprint of everything that came out.
+/// Knows nothing about games: any program with a few doors in and out can use it.
+Package {
+    name: "tape"
+    src: "."
+    caps: []
+    test_caps: []
+}

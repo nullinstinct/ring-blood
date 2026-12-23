@@ -1,0 +1,440 @@
+/// The spatial rings: ways to use the empty space around the ring, so you see what is next without looking for it.
+/// Every circle also wears one band per tap: two bands means tap it twice, three means three times.
+/// Sizes here are millimetres on the phone, as they were measured for thumbs. 27.65 mm is one ring radius.
+namespace ring
+
+const ECHO: u8 = 0
+const BEAM: u8 = 1
+const SKY: u8 = 2
+const ECLIPSE: u8 = 3
+const WELL: u8 = 4
+const SWELL: u8 = 5
+const RINGS_N: i64 = 6
+/// Name, the number it has always had in the play log, and what it does.
+const RING_KIND: [(str, i64, str); 6] = [
+    ("Echo", 8, "The plain ring with its bands, nothing else.")
+    ("Lighthouse", 12, "A beam shines out past the ring, behind the next circle.")
+    ("Sky", 13, "The space above lights up on the side of the thumb that plays next. Your hands never cover it.")
+    ("Eclipse", 11, "A huge ring of light closes in from the edges of the screen and lands on the big beats.")
+    ("Well", 4, "The ring is a deep tube. Circles rise out of it and reach the surface on the beat.")
+    ("Swell", 10, "Never breathes in. The ring grows shells into the empty space, then flashes.")
+]
+/// Shown in this order: the ones were kept most come first.
+const RING_ORDER: [u8; 6] = [SKY, BEAM, ECHO, ECLIPSE, WELL, SWELL]
+const MARK_NAME: [str; 3] = ["Slices", "Tight stack", "Waves"]
+const BAND_NAME: [str; 4] = ["Hair", "Thin", "Half", "Wide"]
+const BAND_MM: [f64; 4] = [1.2, 1.7, 2.3, 3.0]
+const LIFT_NAME: [str; 4] = ["Normal", "3 mm up", "5 mm up", "8 mm up"]
+const LIFT_MM: [f64; 4] = [0.0, 3.0, 5.0, 8.0]
+const BREATH_NAME: [str; 3] = ["Often", "Drops only", "Off"]
+const MM: f64 = 27.65
+const BAND_AT: f64 = 10.0 // from the middle of a circle to its band
+const WALL: f64 = 0.29 // half the thickness of the usual ring, in ring radiuses
+
+/// Which ring is up, and how it is set. `on` is false everywhere but the Rings page. `echo` puts bands on
+/// repeated circles and lets doubles pinch the ring on every other page.
+@derive(Copy)
+pub struct Space { on: bool = false, echo: bool = false, ring: u8 = SKY, marks: u8 = 0, band: u64 = 1, lift: u64 = 1, breath: u8 = 2, map: u64 = 0 }
+
+/// A written map as moves.
+fn read_map(text: str) -> Vec<Move> {
+    let out: Vec<Move> = []
+    for word in text.split(" ") {
+        let both = word.split("+")
+        let a = pad_named(both[0]) ?? C
+        out.push(if word == "-" { wait(1) } else if both.len() > 1 { pair(a, pad_named(both[1]) ?? C) } else { tap(a) })
+    }
+    out
+}
+
+// ---------- Fitting and breathing ----------
+
+/// How far past a side circle's middle its widest band reaches, in mm.
+fn Space.reach(q: Space) -> f64 { if q.marks == 1 { q.tight(2.0) + 0.4 } else { BAND_AT + BAND_MM[q.band] / 2.0 } }
+fn Space.tight(q: Space, o: f64) -> f64 {
+    let near = BAND_AT + BAND_MM[q.band] / 2.0 + 0.6
+    if o < 1.0 { BAND_AT + (near - BAND_AT) * o } else { near + (o - 1.0) * 1.15 }
+}
+
+/// Never shrink the ring. The circles move in just enough for their bands, and the wall thickens so its outer edge stays put.
+pub fn Stage.shape(mut s: Stage) {
+    s.rad0 = 1.0
+    s.half0 = WALL
+    s.y = s.y0
+    if s.sp.on || s.sp.echo {
+        let u = s.r / MM
+        if s.sp.on { s.y -= LIFT_MM[s.sp.lift] * u }
+        s.rad0 = std.num.min(1.0, (s.w / 2.0 / u - s.sp.reach() - 0.3) / MM)
+        s.half0 = std.num.max(WALL, std.num.min(35.75 / MM - s.rad0, s.rad0 - 11.3 / MM))
+    }
+    s.rad = s.rad0
+    s.half = s.half0
+}
+
+/// Every 16 beats at half strength, and the song's own drops at full.
+pub fn Stage.plan_beats(mut s: Stage, song: Song, start: i64) {
+    s.big.clear()
+    s.slip = [0.0; 7]
+    s.taken = [-9; 7]
+    s.shape()
+    if !s.sp.on { return }
+    for b in start / 2 + 1..song.beats() {
+        if song.opens(b) { s.big.push((b.to_f64(), 1.0)) } else if (b - start / 2) % 16 == 0 { s.big.push((b.to_f64(), 0.5)) }
+    }
+}
+
+fn soft(x: f64) -> f64 { smooth(0.0, 1.0, x) }
+/// How far the ring has drawn in for the next big beat, 0 to 1. It lets go within half a beat.
+fn Stage.build(s: Stage, b: f64, all: bool) -> f64 {
+    let v: f64 = 0.0
+    for q in s.big { if all || q.1 == 1.0 { v = std.num.max(v, q.1 * if b < q.0 { soft((b - q.0 + 8.0) / 7.5) } else { 1.0 - soft((b - q.0) / 0.45) }) } }
+    v
+}
+fn Stage.burst(s: Stage, b: f64) -> f64 {
+    let v: f64 = 0.0
+    for q in s.big { if b >= q.0 { v = std.num.max(v, q.1 * std.f64.exp((q.0 - b) * 0.9)) } }
+    v
+}
+
+/// Taps on one circle, one after another: the first and last beat of the row that holds `beat`.
+fn Run.row(r: Run, beat: i64, pad: u8) -> (i64, i64) {
+    let (a, z) = (beat, beat)
+    while a > 0 && r.repeats(a - 1, pad) { a -= 1 }
+    while (z + 1) * 2 <= r.last_slot && r.repeats(z + 1, pad) { z += 1 }
+    (a, z)
+}
+fn Run.repeats(r: Run, beat: i64, pad: u8) -> bool {
+    let i = beat.to_u64()
+    if beat < 0 || i >= r.chart.len() { return false }
+    let e = r.chart[i]
+    !e.rest && e.kind == PLAIN && e.hold == 0 && (e.a == pad || e.b == pad)
+}
+
+/// Once a frame: breathe, kick on big beats, and slide the waiting bands in after each tap.
+pub fn Stage.ring_step(mut s: Stage, r: Run, dt: f64) {
+    if !s.sp.on && !s.sp.echo { return }
+    let b = (r.clk - r.song.lead) / r.beat()
+    let was = b - dt / 1000.0 / r.beat()
+    let breathes = s.sp.on && s.sp.breath < 2 && s.sp.ring != SWELL
+    let tight = if breathes && !s.calm { 1.0 - 0.25 * s.build(b, s.sp.breath == 0) } else { 1.0 }
+    s.rad = s.rad0 * tight
+    s.half = s.half0 * tight
+    let push: f64 = 0.0
+    for q in s.big { if was < q.0 && b >= q.0 { push = q.1 * if breathes { 1.2 } else if s.sp.ring == SWELL || s.sp.ring == ECLIPSE { 1.4 } else { 0.6 } } }
+    if !s.calm { s.vs += push * 1.3 }
+    let seen: [bool; 7] = [false; 7]
+    for d in r.dots {
+        let p = d.pad.to_u64()
+        if seen[p] || d.slot % 2 != 0 || d.early != 0.0 { continue }
+        seen[p] = true
+        let at = d.slot / 2
+        let (a, _) = r.row(at, d.pad)
+        let old = s.taken[p]
+        if old >= a && old < at { s.slip[p] = std.num.min(1.0, s.slip[p] + (at - old).to_f64()) } else if old != at { s.slip[p] = 0.0 }
+        s.taken[p] = at
+    }
+    // The pinch springs back a little past round, then settles, all within a fifth of a second.
+    let left = std.num.min(50.0, dt) / 1000.0
+    while left > 0.0 {
+        let h = std.num.min(0.004, left)
+        s.vp += (0.0 - 676.0 * s.pinch - 32.24 * s.vp) * h
+        s.pinch = std.num.clamp(s.pinch + s.vp * h, -0.12, 0.2)
+        left -= 0.004
+    }
+    for p in 0..7u64 { s.slip[p] *= std.f64.exp(0.0 - dt / 50.0) }
+}
+
+/// The second thumb of a pair landed: squeeze the ring between the two.
+pub fn Run.squeeze(r: Run, mut s: Stage, d: Dot, hard: f64) {
+    let e = r.chart[(d.slot / 2).to_u64()]
+    let (p, q) = (s.pos(e.a), s.pos(e.b))
+    s.axis = std.f64.atan2(q.1 - p.1, q.0 - p.0)
+    // The squeeze takes over from the even punch, so its direction is what you see.
+    s.vs *= 0.3
+    s.vp += 8.6 * std.num.clamp(hard, 0.75, 1.3)
+    s.clap = [e.a, e.b]
+    s.clap_at = r.now
+}
+
+/// Light that jumps from both thumbs to the middle of the line between them.
+pub fn Sheet.clap(mut o: Sheet, s: Stage, now: f64) {
+    let k = (now - s.clap_at) / 200.0
+    if k < 0.0 || k >= 1.0 { return }
+    let (p, q) = (s.pos(s.clap[0]), s.pos(s.clap[1]))
+    let m = mix(p, q, 0.5)
+    let (head, tail, fade) = (unit(k * 1.9), unit(k * 1.4 - 0.2), 1.0 - k)
+    for from in [p, q] {
+        let (a, b) = (mix(from, m, tail), mix(from, m, head))
+        o.line(a, b, (0.075 * fade + 0.01) * s.r, LIT, 0.55 * fade)
+        o.line(a, b, (0.028 * fade + 0.006) * s.r, WHITE, 0.9 * fade)
+    }
+    o.glow(m, (0.18 + 0.3 * k) * s.r, LIT, 0.7 * fade * head)
+}
+
+/// The eight numbers the background shader reads for the space around the ring.
+pub fn Stage.space(s: Stage, r: Run) -> [f64; 8] {
+    if !s.sp.on { return [s.rad, s.half, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0] }
+    let b = (r.clk - r.song.lead) / r.beat()
+    let out: [f64; 8] = [s.rad, s.half, s.sp.ring.to_f64(), 0.0, 9.0, 9.0, 0.0, s.burst(b)]
+    if s.sp.ring == BEAM || s.sp.ring == SKY {
+        // Angles of the next one or two circles. 8 means the middle, 9 means none.
+        let n: u64 = 0
+        for d in r.dots {
+            if d.early != 0.0 || d.due() > 1000.0 || n > 1 { continue }
+            if n == 1 && d.group != r.group_of_first() { break }
+            out[4 + n] = if d.pad >= 6 { 8.0 } else { d.pad.to_f64() * std.f64.PI / 3.0 }
+            out[3] = unit(1.0 - d.due() / (r.beat() * 1000.0))
+            n += 1
+        }
+    }
+    if s.sp.ring == ECLIPSE { for q in s.big { if q.0 - b > 0.0 && q.0 - b < 8.0 {
+        out[6] = (q.0 - b) / 8.0
+        out[3] = (0.3 + 0.45 * q.1) * soft((1.0 - out[6]) * 2.2)
+        break
+    } } }
+    if s.sp.ring == WELL { out[6] = fract(b * 0.5) }
+    if s.sp.ring == SWELL { out[6] = s.build(b, true) }
+    out
+}
+fn Run.group_of_first(r: Run) -> i64 {
+    for d in r.dots { if d.early == 0.0 { return d.group } }
+    -1
+}
+
+// ---------- Circles and bands ----------
+
+const LIT: Ink = Ink { r: 255.0, g: 197.0, b: 140.0 }
+const WAITING: Ink = Ink { r: 224.0, g: 163.0, b: 102.0 }
+const WAITING_2: Ink = Ink { r: 201.0, g: 141.0, b: 85.0 }
+const NIGHT: Ink = Ink { r: 8.0, g: 13.0, b: 23.0 }
+
+/// Where a circle is drawn and how large. In the Well it rises from the deep; everywhere else it sits on the ring.
+fn Stage.rise(s: Stage, d: Dot) -> ((f64, f64), f64) {
+    let p = s.pos(d.pad)
+    if !s.sp.on || s.sp.ring != WELL { return (p, 1.0) }
+    let k = 1.0 / (1.0 + 2.3 * unit(d.due() / 1230.0))
+    (mix((s.x, s.y - 0.42 * s.r), p, k), k)
+}
+
+/// An arc whose ends are square: the round caps are taken off its length.
+fn Sheet.cut(mut o: Sheet, p: (f64, f64), r: f64, w: f64, a: f64, sweep: f64, ink: Ink, alpha: f64) {
+    if sweep >= std.f64.TAU - 0.001 { o.ring(p, r, w, ink, alpha) } else if sweep > w / r { o.arc(p, r, w, a + w / r / 2.0, sweep - w / r, ink, alpha) }
+}
+
+/// One band per tap, all shown before the first. Each tap takes one away and the rest move in.
+/// The band for the tap that is due fills up, and is full exactly on the beat.
+pub fn Sheet.bands(mut o: Sheet, s: Stage, r: Run) {
+    let u = s.r / MM
+    let w = BAND_MM[s.sp.band] * u
+    let radius = BAND_AT * u
+    let done: [bool; 7] = [false; 7]
+    let next = r.group_of_first()
+    for d in r.dots {
+        let p = d.pad.to_u64()
+        let at = d.slot / 2
+        if done[p] || d.slot % 2 != 0 || d.early != 0.0 || !r.repeats(at, d.pad) || d.due() < 0.0 - LATE { continue }
+        done[p] = true
+        let (a, z) = r.row(at, d.pad)
+        if z == a && (!s.sp.on || d.group != next) { continue }
+        let show = if at > a { 1.0 } else { unit((1230.0 - d.due()) / 200.0) }
+        let full = unit(1.0 - d.due() / (r.beat() * 1000.0))
+        let c = s.pos(d.pad)
+        // Bands open toward the middle of the ring, where thumbs cover least.
+        let q = if d.pad >= 6 { 0.0 - std.f64.PI / 2.0 } else { std.f64.atan2(s.y - c.1, s.x - c.0) }
+        if s.sp.marks == 0 {
+            let n = (z - a + 1).to_f64()
+            let each = std.f64.TAU / n
+            let gap = if z > a { 0.2 } else { 0.0 }
+            for j in at..z + 1 {
+                let from = q - each / 2.0 + (j - a).to_f64() * each + gap / 2.0
+                let long = each - gap
+                o.cut(c, radius, w + 0.7 * u, from - 0.02, long + 0.04, NIGHT, 0.8 * show)
+                o.cut(c, radius, w, from, long, if j > at { Ink { r: 176.0, g: 124.0, b: 78.0 } } else { Ink { r: 58.0, g: 44.0, b: 37.0 } }, show)
+                if j == at { o.cut(c, radius, w, from + long * (1.0 - full) / 2.0, long * full, LIT, 0.95 * show) }
+            }
+            continue
+        }
+        let j = z
+        while j >= at {
+            let out = (j - at).to_f64() + s.slip[p]
+            let k = std.num.min(1.0, out)
+            let ink = if out > 1.5 { WAITING_2 } else { WAITING }
+            if out < 0.02 {
+                o.ring(c, radius, w, Ink { r: 255.0, g: 176.0, b: 102.0 }, 0.2 * show)
+                o.cut(c, radius, w, q - std.f64.PI * full, std.f64.TAU * full, LIT, 0.95 * show)
+            } else if s.sp.marks == 1 {
+                let ring = s.sp.tight(out) * u
+                let v = w + (0.8 * u - w) * k
+                o.ring(c, ring, v + 0.5 * u, NIGHT, 0.9 * k * show)
+                o.ring(c, ring, v, ink, show)
+            } else {
+                // Waves open up into the full band as they slide in.
+                let ring = (BAND_AT + out * (BAND_MM[s.sp.band] + 0.6)) * u
+                let half = std.f64.PI + (1.02 - 0.05 * out - std.f64.PI) * k
+                o.cut(c, ring, w + 0.6 * u, q - half, half * 2.0, NIGHT, 0.9 * k * show)
+                o.cut(c, ring, w, q - half, half * 2.0, ink, show)
+            }
+            j -= 1
+        }
+    }
+}
+
+// ---------- The page ----------
+
+fn Space.names(q: Space) -> str { "{\"marks\":\"${MARK_NAME[q.marks.to_u64()]}\",\"band\":[\"${BAND_NAME[q.band]}\",${BAND_MM[q.band]}],\"lift\":${LIFT_MM[q.lift]},\"breathe\":\"${BREATH_NAME[q.breath.to_u64()]}\"}" }
+
+pub fn App.read_rings(mut a: App, text: str) fails { std.json.Bad } {
+    if text.is_empty() { return }
+    let c = std.json.Cursor.new(text)
+    let q = Space {}
+    q.ring = std.num.clamp(c.i64_or("ring", 2)?, 0, RINGS_N - 1).to_u8()
+    q.marks = std.num.clamp(c.i64_or("marks", 0)?, 0, 2).to_u8()
+    q.band = std.num.clamp(c.i64_or("band", 1)?, 0, 3).to_u64()
+    q.lift = std.num.clamp(c.i64_or("lift", 1)?, 0, 3).to_u64()
+    q.breath = std.num.clamp(c.i64_or("breath", 2)?, 0, 2).to_u8()
+    q.map = std.num.clamp(c.i64_or("map", 0)?, 0, RING_MAP.len().to_i64() - 1).to_u64()
+    a.rings = q
+}
+
+/// A small picture of each ring.
+fn ring_icon(i: i64) -> str {
+    let s = "<svg viewBox='-32 -32 64 64' aria-hidden='true'>"
+    if i == 1 { s.push("<path d='M0 0L6 -34L34 -34L34 -6Z' fill='#59d0ff' opacity='.55'/>") }
+    if i == 2 { s.push("<circle cx='17' cy='-20' r='14' fill='#60c4ff' opacity='.6'/>") }
+    if i == 3 { s.push("<circle r='29' fill='none' stroke='#7d8cff' stroke-width='4'/>") }
+    if i == 4 { s.push("<circle cy='-4' r='11' fill='none' stroke='#2a5cae' stroke-width='4'/><circle cy='-6' r='5' fill='none' stroke='#1c3f7c' stroke-width='3'/>") }
+    if i == 5 { s.push("<circle r='25' fill='none' stroke='#3a78d8' stroke-width='3' opacity='.7'/><circle r='30' fill='none' stroke='#3a78d8' stroke-width='2' opacity='.4'/>") }
+    s.push("<circle r='18' fill='none' stroke='#2f69c4' stroke-width='9'/>")
+    for k in 0..6i64 {
+        let t = k.to_f64() * std.f64.PI / 3.0
+        s.push("<circle cx='${px(18.0 * std.f64.cos(t))}' cy='${px(18.0 * std.f64.sin(t))}' r='2.6' fill='#f0a354' opacity='.6'/>")
+    }
+    s.push("<circle cx='9' cy='-15.6' r='6' fill='none' stroke='#ffc58c' stroke-width='2' stroke-dasharray='15 4'/><circle r='3.6' fill='#f0a354'/></svg>")
+    s
+}
+
+fn picks(title: str, act: str, names: [str], on: u64) -> str {
+    let h = "<section class='qkMove rgRow'><span>${title}</span><div role='group' aria-label='${title}' style='grid-template-columns:repeat(${names.len()},1fr)'>"
+    for i in 0..names.len() { h.push("<button data-act='rg-${act}' data-i='${i}' class='${if i == on { "on" } else { "" }}' aria-pressed='${i == on}'>${names[i]}</button>") }
+    h.push("</div></section>")
+    h
+}
+
+pub fn App.rings_html(a: App) -> str {
+    let q = a.rings
+    let h = "<div class='labTop'><a href='${esc(a.home)}'>← Home</a><a href='#' data-act='menu'>Songs</a></div><h1>Rings</h1><p id='labMessage' role='status'>${if a.message.is_empty() { "Every circle has a band. Two bands means tap it twice, three means three times.".clone() } else { a.message.clone() }}</p>"
+    h.push("<p class='plWait' id='plWait' role='status'>${a.waiting_html()}</p>${a.card_html()}")
+    let maps: Vec<str> = []
+    for m in RING_MAP { maps.push(m.0.clone()) }
+    h.push("${picks("Map", "map", maps, q.map)}<div class='mpList rgList'>")
+    for at in RING_ORDER {
+        let i = at.to_i64()
+        let k = RING_KIND[i.to_u64()]
+        let on = i == q.ring.to_i64()
+        h.push("<button data-act='rg-ring' data-i='${i}' class='${if on { "on" } else { "" }}' aria-pressed='${on}'>${ring_icon(i)}<span><b>${k.0}</b><small>${k.2}</small></span><em>${a.last_mark("SP${k.1} ${k.0}")}</em></button>")
+    }
+    h.push("</div>${picks("How a circle says “again”", "marks", MARK_NAME, q.marks.to_u64())}${picks("Band", "band", BAND_NAME, q.band)}${picks("Ring height", "lift", LIFT_NAME, q.lift)}")
+    if q.ring != SWELL { h.push(picks("Breathe", "breath", BREATH_NAME, q.breath.to_u64())) }
+    h.push("<div id='dock' class='qkDock'><button id='labPlay' data-act='rg-play' class='primary'>▶ Play ${RING_KIND[q.ring.to_u64()].0}</button></div>")
+    h
+}
+
+pub fn App.ring_event2(mut a: App, act: str, i: i64) {
+    a.message = ""
+    let n = std.num.max(0i64, i)
+    match act {
+        "ring" => a.rings.ring = std.num.min(n, RINGS_N - 1).to_u8()
+        "marks" => a.rings.marks = std.num.min(n, 2).to_u8()
+        "band" => a.rings.band = std.num.min(n.to_u64(), RING_MAP.len() - 1)
+        "lift" => a.rings.lift = std.num.min(n.to_u64(), RING_MAP.len() - 1)
+        "breath" => a.rings.breath = std.num.min(n, 2).to_u8()
+        "map" => a.rings.map = std.num.min(n.to_u64(), RING_MAP.len() - 1)
+        "play" => {
+            a.play_ring()
+            return
+        }
+        _ => return
+    }
+    let q = a.rings
+    a.tell(["store", "rings", "{\"ring\":${q.ring},\"marks\":${q.marks},\"band\":${q.band},\"lift\":${q.lift},\"breath\":${q.breath},\"map\":${q.map}}"])
+    a.show(true)
+}
+
+pub fn App.next_ring(mut a: App) {
+    let at: u64 = 0
+    for i in 0..6u64 { if RING_ORDER[i] == a.rings.ring { at = i } }
+    a.rings.ring = RING_ORDER[(at + 1) % 6]
+    a.play_ring()
+}
+
+pub fn App.play_ring(mut a: App) {
+    let m = RING_MAP[a.rings.map]
+    let .Some(song) = song_index(m.1) else { return }
+    a.song = song
+    let seq = read_map(m.3)
+    let start = m.2 * 2
+    let end = start + 2 * (beats_in(seq) - 1)
+    let kind = RING_KIND[a.rings.ring.to_u64()]
+    let made = Made { action: "load", name: m.0.clone(), mix: a.rings.names(), hash: hash(moves_text(seq, true)) }
+    a.play_logged(Source { seq: seq.clone(), start, made, proto: "SP${kind.1} ${kind.0}" }, Plan { moves: seq.clone(), start, excerpt: .Some((start, end)), fill: 0.0 })
+}
+
+test "every ring map plays exactly the circles that were written" {
+    for m in RING_MAP {
+        let .Some(i) = song_index(m.1) else { assert false }
+        let ev = played(SONGS[i], read_map(m.3), m.2 * 2, 0.0, Style {})
+        let words = m.3.split(" ")
+        assert ev.len() == words.len()
+        for k in 0..words.len() {
+            if words[k] == "-" {
+                assert ev[k].rest
+                continue
+            }
+            let both = words[k].split("+")
+            assert ev[k].kind == PLAIN && ev[k].both() == (both.len() > 1)
+            for w in both {
+                let one = pad_named(w) ?? NONE
+                assert ev[k].a == one || (ev[k].both() && ev[k].b == one)
+            }
+        }
+    }
+}
+
+test "every ring and mark stays finite, and the bands stay on the glass" {
+    let sound: [u8; 512] = [90; 512]
+    let scene: [f32; 88] = [0.0; 88]
+    for kind in 0..6u8 {
+        let a = App.new(3)
+        a.rings = Space { ring: kind, marks: kind % 3, breath: 0, map: (kind % 2).to_u64() }
+        a.page = RINGS
+        a.play_ring()
+        a.stage.fit(440.0, 742.0, 120.0, 680.0)
+        a.loaded()
+        let .Some(r) = std.mem.take(mut a.run) else { assert false }
+        let o = Sheet {}
+        let now: f64 = 0.0
+        let most: i64 = 0
+        let squeezed: f64 = 0.0
+        while r.ended == PLAYING {
+            now += 16.0
+            r.step(mut a.stage, now, r.offset + now / 1000.0)
+            while !r.dots.is_empty() && r.dots[0].due() <= 0.0 {
+                let p = a.stage.pos(r.dots[0].pad)
+                r.touch(mut a.stage, DOWN, 1, p, r.clk)
+                r.touch(mut a.stage, UP, 1, p, r.clk)
+            }
+            let _ = paint(mut a.stage, mut r, sound, mut scene, mut o)
+            for v in o.data { assert v == v }
+            squeezed = std.num.max(squeezed, a.stage.pinch)
+            for v in scene { assert v == v }
+            for d in r.dots { if d.slot % 2 == 0 {
+                let (x, z) = r.row(d.slot / 2, d.pad)
+                most = std.num.max(most, z - x + 1)
+            } }
+        }
+        assert r.misses == 0 && most == 3
+        assert (squeezed > 0.03) && std.f64.abs(a.stage.pinch) < 0.05
+        let side = a.stage.x + a.stage.r * a.stage.rad0
+        assert side + a.stage.sp.reach() * a.stage.r / MM <= 440.0
+    }
+}

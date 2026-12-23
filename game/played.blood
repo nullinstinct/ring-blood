@@ -1,0 +1,254 @@
+/// What a sequence plays as. The sequence itself never changes: doubles that land, taps between slow beats
+/// and holds in the gaps are added on the way to the ring, so one map can be judged both ways.
+namespace ring
+
+/// `land` is how often doubles come, 0 to 3, or -1 to leave them where the sequence has them.
+@derive(Copy, Eq)
+pub struct Style { land: i64 = -1, pace: bool = false, holds: bool = false, echoes: bool = false }
+
+/// One event per beat of the sequence, which starts at slot `start` of the song.
+pub fn played(song: Song, seq: [Move], start: i64, fill: f64, how: Style) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for k in 0..seq.len() {
+        for i in 0..seq[k].beats() {
+            let b = seq[k].beat(i)
+            let slow = b.slow && song.energy((start / 2 + out.len().to_i64()) / 4) == 0
+            out.push(Event {
+                a: b.a, b: b.b, kind: b.kind, rest: b.rest, power: b.power, turn: b.turn, slow: b.slow, of: k.to_i64()
+                look: if b.rest && seq[k].kind != SLIDE { REST } else { seq[k].kind }, fill: if slow { fill * song.beat() * 1000.0 } else { 0.0 }
+            })
+        }
+    }
+    if how.land >= 0 { land_doubles(mut out, song, start / 2, how.land.to_u64(), seq.len()) }
+    if how.pace { add_halves(mut out, song, start / 2) }
+    let n = out.len()
+    if how.holds { add_holds(mut out, 0, n, song.beat()) }
+    if how.echoes { add_echoes(mut out, song, start / 2) }
+    out
+}
+
+/// The first beat of a drop.
+fn Song.opens(s: Song, beat: i64) -> bool { beat % 4 == 0 && s.energy(beat / 4) == 2 && s.energy(beat / 4 - 1) != 2 }
+
+// ---------- Doubles that land ----------
+// A double finishes something: three rim taps go round or swing across, then it lands on beat 2.
+// There are none in quiet parts, none in the two bars before a drop, and a drop still opens on one.
+
+const LAND_LOUD: [i64; 4] = [0, 4, 2, 1]
+const LAND_MID: [i64; 4] = [0, 8, 4, 2]
+const LANDINGS: [(u8, u8); 5] = [(3, 0), (4, 5), (4, 1), (2, 1), (2, 5)]
+
+/// Three taps that lead into a double. `land` is the LANDINGS entry that finishes it best, or 9.
+@derive(Copy)
+struct RunUp { look: u8, pads: [u8; 3], land: u64 = 9 }
+
+fn run_ups(count: i64) -> Vec<RunUp> {
+    let runs: Vec<RunUp> = []
+    let dir: i64 = if count % 4 < 2 { 1 } else { -1 }
+    for r in 0..6i64 {
+        let a = (r + count * 2) % 6
+        runs.push(RunUp { look: CIRCLE, pads: [RIM[((a + 12) % 6).to_u64()], RIM[((a + dir + 12) % 6).to_u64()], RIM[((a + dir * 2 + 12) % 6).to_u64()]] })
+    }
+    let swings: [RunUp; 4] = [
+        RunUp { look: SWING, pads: [BL, BR, BL], land: 1 }, RunUp { look: SWING, pads: [BR, BL, BR], land: 1 }
+        RunUp { look: SWING, pads: [TL, TR, TL], land: 3 }, RunUp { look: SWING, pads: [TR, TL, TR], land: 3 }
+    ]
+    if count % 2 == 0 {
+        for s in swings { runs.push(s) }
+        return runs
+    }
+    let out: Vec<RunUp> = []
+    for i in 0..4u64 { out.push(swings[(i + (count % 4).to_u64()) % 4]) }
+    for r in runs { out.push(r) }
+    out
+}
+
+/// A lone, ordinary tap.
+fn plain(ev: [Event], i: i64) -> bool {
+    if i < 0 || i >= ev.len().to_i64() { return false }
+    let e = ev[i.to_u64()]
+    !e.rest && e.kind == PLAIN && !e.slow && !e.both()
+}
+
+fn land_doubles(mut ev: Vec<Event>, song: Song, base: i64, level: u64, moves: u64) {
+    let was = ev.clone()
+    let n = ev.len()
+    let any = false
+    let broken: Vec<bool> = []
+    for _ in 0..moves { broken.push(false) }
+    for i in 0..n {
+        if !was[i].both() { continue }
+        any = true
+        if level == 0 || !song.opens(base + i.to_i64()) { broken[was[i].of.to_u64()] = true }
+    }
+    if !any { return }
+    // Sweeps and loose doubles become single taps first.
+    for i in 0..n {
+        let e = ev[i]
+        if e.rest || e.kind != PLAIN { continue }
+        if broken[e.of.to_u64()] {
+            ev[i].look = TAP
+            ev[i].styled = true
+        }
+        if !e.both() || (level > 0 && song.opens(base + i.to_i64())) { continue }
+        let pick = C
+        for p in [e.a, e.b, 5, 0, 1, 2, 3, 4] {
+            if i > 0 && (ev[i - 1].a == p || ev[i - 1].b == p) { continue }
+            if i + 1 < n && (was[i + 1].a == p || was[i + 1].b == p) { continue }
+            pick = p
+            break
+        }
+        ev[i].a = pick
+        ev[i].b = NONE
+        ev[i].power = 0
+    }
+    if level == 0 { return }
+    let (since, energy, count, here) = (0i64, -1i64, 0i64, 0i64)
+    let used: [i64; 5] = [0; 5]
+    for i in 0..n {
+        let at = i.to_i64()
+        if (base + at) % 4 != 1 { continue }
+        let bar = (base + at) / 4
+        let e = song.energy(bar)
+        if e != energy {
+            energy = e
+            since = 0
+            here = 0
+        }
+        since += 1
+        if e == 0 || since < (if e == 2 { LAND_LOUD[level] } else { LAND_MID[level] }) || song.pre_drop(bar) { continue }
+        if !plain(ev, at - 3) || !plain(ev, at - 2) || !plain(ev, at - 1) || !plain(ev, at) || i + 1 >= n || ev[i + 1].rest || ev[i + 1].both() { continue }
+        if i >= 4 && ev[i - 4].both() { continue }
+        let after = ev[i + 1].a
+        for f in run_ups(count) {
+            if i >= 4 && !ev[i - 4].rest && (ev[i - 4].a == f.pads[0] || ev[i - 4].b == f.pads[0]) { continue }
+            let best: u64 = 9
+            let top: i64 = 0
+            for k in 0..5u64 {
+                let p = LANDINGS[k]
+                if p.0 == f.pads[2] || p.1 == f.pads[2] || p.0 == after || p.1 == after { continue }
+                let cost = used[k] + if f.land < 9 && k != f.land { 100000 } else { 0 }
+                if best == 9 || cost < top {
+                    best = k
+                    top = cost
+                }
+            }
+            if best == 9 { continue }
+            for q in 0..3u64 {
+                let j = i - 3 + q
+                ev[j].a = f.pads[q]
+                ev[j].look = f.look
+                ev[j].run = count
+                ev[j].styled = true
+            }
+            ev[i].a = LANDINGS[best].0
+            ev[i].b = LANDINGS[best].1
+            ev[i].look = DOUBLE
+            ev[i].run = count
+            ev[i].styled = true
+            ev[i].power = if e != 2 { 100 } else if here % 2 == 1 { 140 } else { 120 }
+            used[best] += 1
+            count += 1
+            here += 1
+            since = 0
+            break
+        }
+    }
+}
+
+// ---------- Pace ----------
+// Slow songs get single taps between beats: one or two a bar, more in loud parts, leading into the next beat.
+
+const PACE_MS: f64 = 500.0
+const PACE_SLOW: f64 = 560.0
+const PACE_SHARE: [f64; 3] = [0.35, 1.0, 1.4]
+
+fn add_halves(mut ev: Vec<Event>, song: Song, base: i64) {
+    let ms = song.beat() * 1000.0
+    let n = ev.len().to_i64()
+    if ms <= PACE_SLOW || n == 0 { return }
+    let owed: f64 = 0.0
+    for bar in base / 4..(base + n - 1) / 4 + 1 {
+        let lo = std.num.max(0i64, bar * 4 - base)
+        let hi = std.num.min(n, bar * 4 + 4 - base)
+        owed += (hi - lo).to_f64() * (ms / PACE_MS - 1.0) * PACE_SHARE[song.energy(bar).to_u64()]
+        let here: i64 = 0
+        for q in [3i64, 1, 2, 0] {
+            let at = bar * 4 + q - base
+            if at < lo || at >= hi { continue }
+            if owed < 1.0 || here == 2 { break }
+            if at + 1 >= n { continue }
+            let i = at.to_u64()
+            let e = ev[i]
+            let next = ev[i + 1]
+            if e.rest || next.rest || next.slow || e.both() || e.kind != PLAIN || next.kind != PLAIN || song.opens(base + at + 1) || next.half != NONE { continue }
+            if i > 0 && ev[i - 1].half != NONE { continue }
+            let p = between(e.a, next, at)
+            if p == NONE { continue }
+            ev[i].half = p
+            owed -= 1.0
+            here += 1
+        }
+        owed = std.num.min(2.0, owed)
+    }
+}
+
+/// The pad between two beats: the free thumb where there is one, the center when the hands are crossing over.
+fn between(from: u8, to: Event, i: i64) -> u8 {
+    if to.both() { return if from == C { NONE } else { C } }
+    if from == C && to.a == C { return if i % 2 == 1 { L } else { R } }
+    if from == C { return flipped(to.a) }
+    if to.a == C { return flipped(from) }
+    if on_left(from) == on_left(to.a) { flipped(from) } else { C }
+}
+pub fn on_left(p: u8) -> bool { p >= 2 && p <= 4 }
+
+// ---------- What it is made of ----------
+
+/// A stretch of beats that belongs together, for the rating card and the play log.
+@derive(Copy, Eq)
+pub struct Span { kind: u8, from: i64, to: i64 }
+
+pub fn spans(ev: [Event]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let last: (bool, i64) = (false, -1)
+    for i in 0..ev.len() {
+        let e = ev[i]
+        let kind = if e.rest && e.look != SLIDE { REST } else { e.look }
+        let id = if e.styled { (true, if kind == DOUBLE { -1 } else { e.run }) } else { (false, e.of) }
+        let n = out.len()
+        if n > 0 && id == last && out[n - 1].kind == kind { out[n - 1].to = i.to_i64() + 1 } else { out.push(Span { kind, from: i.to_i64(), to: i.to_i64() + 1 }) }
+        last = id
+    }
+    out
+}
+
+/// One beat as the play log writes it: pads, then ! strength, > throw, < catch, { } the ends of a slide, ~ a slow dot.
+pub fn Event.text(e: Event) -> str {
+    if e.rest { return "-" }
+    let t = PAD[e.a.to_u64()].clone()
+    if e.both() {
+        t.push("+${PAD[e.b.to_u64()]}")
+        if e.power != 0 && e.power != 100 { t.push("!${e.power}") }
+    }
+    t.push(["", ">", "<", "{", "}"][e.kind.to_u64()])
+    if e.fill > 0.0 { t.push("~") }
+    t
+}
+
+test "doubles land on beat 2 after three taps, with taps between beats and holds beside them" {
+    let song = SONGS[0]
+    let taste = Taste { on: true, slides: true, level: [2, 3, 2, 2, 2, 2, 2, 2, 2] }
+    for seed in 1..30u32 {
+        let .Some(r) = roll(WHOLE, seed, song, Draft { taste }, []) else { continue }
+        let ev = played(song, r.seq, 0, 2.0, Style { land: 2, pace: true, holds: true })
+        assert ev.len().to_i64() == beats_in(r.seq)
+        for i in 1..ev.len() {
+            if !ev[i].both() || ev[i].kind != PLAIN { continue }
+            assert i % 4 == 1 || song.opens(i.to_i64())
+        }
+        let covered: i64 = 0
+        for s in spans(ev) { covered += s.to - s.from }
+        assert covered == ev.len().to_i64()
+    }
+}

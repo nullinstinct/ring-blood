@@ -1,6 +1,17 @@
-.blood/
+# Personal songs, notes and the private site. Never commit anything in here.
+private/
+
+# Build output
+bin/
+dist/
 *.wasm
 !docs/ring.wasm
+.blood/
+.wrangler/
+node_modules/
+__pycache__/
+attack-*.tape
+*.log
 .DS_Store
-web/ear/ort.*
-web/ear/model.bin
+.claude/
+CLAUDE.md

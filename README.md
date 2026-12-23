@@ -1,6 +1,6 @@
 # Ring (in Blood)
 
-A rhythm game rewritten in [Blood](https://blood-lang.org) (`v0.0.19`) compiling to `wasm32-unknown-unknown` (0 host imports) with a ~410-line WebGL2/WebAudio browser shell.
+A rhythm game rewritten in [Blood](https://blood-lang.org) (`v0.0.19`) compiling to `wasm32-unknown-unknown` (0 host imports) with a ~490-line WebGL2/WebAudio browser shell.
 
 Early WIP — the core engine is in place; mechanics, performance, and visuals are still evolving.
 
@@ -8,15 +8,15 @@ Early WIP — the core engine is in place; mechanics, performance, and visuals a
 
 <a href="https://nullinstinct.github.io/ring-blood/demo.mp4"><img src="docs/preview.png" alt="Ring in Blood demo" width="280"></a>
 
-Read `main.blood`, `draw.blood`, `swarm.blood`, and `docs/blood.js` if you want to see how it fits together.
+Read `game/main.blood`, `game/draw.blood`, `game/swarm.blood`, and `game/web/blood.js` if you want to see how it fits together.
 
 ## Build & Run
 
 Needs [Blood](https://github.com/anomalyco/blood) (`v0.0.19`), `wasm-ld` (`brew install lld`), and Node.js.
 
 ```sh
-./tools/build.sh
-node tools/serve.cjs
+sh game/tools/build.sh
+node game/tools/serve.cjs
 ```
 
 Open `http://127.0.0.1:8191`.
@@ -24,9 +24,29 @@ Open `http://127.0.0.1:8191`.
 To verify:
 
 ```sh
-blood check && blood test && blood lint
-node tools/scores.cjs
+sh check.sh
+node game/tools/scores.cjs
 ```
+
+## The tools around it
+
+Also written in Blood, and possibly more useful to you than the game. Measured on an M1 Pro with Blood 0.0.19.
+
+| | What it does | Try it |
+|---|---|---|
+| **Flight recorder** (`tape/`, `replay/`) | Records everything that goes into the WebAssembly game, then replays it in a **native** build and compares every step. A 96-second run replays in 0.2 s and matches exactly | `bin/replay replay/saved/*.tape` |
+| **Random players** (`attack/`) | Seeded players press any button, tap badly and reload damaged saves. They found two real crashes. The same seed always does the same thing | `bin/attack 40 1` |
+| **Random rules** (`game/verify_tests.blood`) | Blood's own `verify` package: any moves, laid anywhere, must make a playable map | `blood test -k 'any moves'` |
+| **Exhaustive rule** (`game/rules_tests.blood`) | Tries every possible four-beat row against a second, slow and obvious version of the comfort rule | `blood test -k 'every row'` |
+| **Homepage** (`home/`) | A menu laid out and drawn by Blood's `ui` and `ui.web` packages. It comes from a bigger site, so two of its links lead nowhere here | `sh home/build.sh` |
+
+`sh check.sh` builds the tools into `bin/` and runs all of it except the homepage build.
+
+To record your own run, add `?record` to the address, play, and press **Save recording**.
+
+**Limits:** a replay covers game logic and drawing data. It says nothing about sound, the GPU or touch delay.
+
+Working on this with a coding agent? [AGENTS.md](AGENTS.md) has the short version.
 
 ## Bundled Audio (Creative Commons)
 

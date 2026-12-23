@@ -1,0 +1,667 @@
+/// The rating card. It opens after every play: keep, meh or kill the whole run, then the run cut into parts.
+/// A part can be watched and heard again with your own taps, played again, liked or not, and given a note.
+namespace ring
+
+const PART_NAME: [str; 9] = ["Tap", "Double", "Grip", "Sweep", "Circle", "Swing", "Snap-back", "Rest", "Slide"]
+
+/// What a beat asked for. `a` is NONE on a rest.
+@derive(Copy)
+struct Asked { a: u8 = NONE, b: u8 = NONE, kind: u8 = PLAIN }
+fn Asked.count(q: Asked) -> u64 { if q.a == NONE { 0 } else if q.b == NONE { 1 } else { 2 } }
+/// What the player did there: nothing yet, or how early or late each tap was.
+struct Answer { seen: bool = false, ms: Vec<i64> = [] }
+struct Half { at: i64, pad: u8, hit: Answer }
+@derive(Copy)
+struct Glided { at: i64, beats: i64, dir: i64, thumbs: i64, landed: i64 }
+struct Stretch { from: i64, to: i64, moves: Vec<Span>, section: u64 }
+
+/// A logged run, unpacked for the card.
+pub struct Past {
+    start: i64 = 0, beats: i64 = 0, end: i64 = 0, lab: bool = false, fill: f64 = 2.0, style: Style = Style {}, tune: [i64; 26] = DEFAULT_TUNE, level: u64 = 1
+    seq: Vec<Move> = [], moves: Vec<Span> = [], asked: Vec<Asked> = [], texts: Vec<str> = [], hits: Vec<Answer> = [], halves: Vec<Half> = []
+    holds: Vec<(i64, i64)> = [], lets: Vec<(i64, bool)> = [], slides: Vec<Glided> = [], parts: Vec<Stretch> = []
+}
+/// The chosen stretch: parts `part` to `last`, one move inside a part, or everything to the end.
+@derive(Copy, Eq)
+struct Pick { part: u64, last: u64, end: bool = false, from: i64, to: i64 }
+@derive(Copy)
+struct Again { from: f64, to: f64, going: bool = false }
+
+/// The open card. An empty id means none is open.
+pub struct Card { id: str = "", past: Past = Past {}, sel: Option<Pick> = .None, again: Option<Again> = .None, note: str = "" }
+/// A part being played again, and the card to go back to.
+pub struct Trying { id: str, sel: Pick }
+
+fn read_answer(c: std.json.Cursor) -> Answer fails { std.json.Bad } {
+    if c.kind()? == std.json.Kind.Null { return Answer {} }
+    let out = Answer { seen: true }
+    let list = c
+    while list.next_elem()? is .Some(q) { out.ms.push(q.as_i64()?) }
+    out
+}
+
+fn read_asked(text: str) -> Asked {
+    let q = Asked {}
+    let names = ""
+    let tail = false
+    for c in text.chars() {
+        if c == '!' || c == '~' || c == '<' || c == '>' || c == '{' || c == '}' { tail = true }
+        if !tail { names.push_char(c) }
+        if c == '>' { q.kind = THROW }
+        if c == '<' { q.kind = CATCH }
+        if c == '{' { q.kind = SLIDE_ON }
+        if c == '}' { q.kind = SLIDE_OFF }
+    }
+    let both = names.split("+")
+    q.a = pad_named(both[0]) ?? NONE
+    if both.len() > 1 { q.b = pad_named(both[1]) ?? NONE }
+    q
+}
+
+fn read_past(core: str, song: Song) -> Past fails { std.json.Bad } {
+    let c = std.json.Cursor.new("{${core}}")
+    let p = Past { start: c.field("start")?.as_i64()?, beats: c.field("beats")?.as_i64()?, fill: c.f64_or("fill", 2.0)? }
+    p.level = std.num.clamp(c.i64_or("level", 1)?, 0, 2).to_u64()
+    p.style = Style { land: c.i64_or("land", -1)?, pace: c.str_or("pace", "beat")? == "match", holds: false, echoes: c.bool_or("echoes", false)? }
+    if c.opt_field("seq")? is .Some(q) { p.seq = read_moves(q)? } else { p.lab = true }
+    if c.opt_field("tune")? is .Some(t) {
+        for k in 0..TUNES {
+            let v = t.i64_or(TUNE_KEY[k], DEFAULT_TUNE[k])?
+            if allowed(k, v) { p.tune[k] = v }
+        }
+    }
+    let pads = c.field("pads")?
+    while pads.next_elem()? is .Some(q) {
+        let text = q.as_str()?
+        p.asked.push(read_asked(text))
+        p.texts.push(move text)
+    }
+    let r = c.field("result")?
+    let hits = r.field("hits")?
+    while hits.next_elem()? is .Some(q) { p.hits.push(read_answer(q)?) }
+    p.beats = std.num.min(p.beats, std.num.min(p.asked.len(), p.hits.len()).to_i64())
+    if c.opt_field("moves")? is .Some(list) {
+        while list.next_elem()? is .Some(q) {
+            let name = q.field("type")?.as_str()?
+            let kind: u8 = 0
+            for i in 0..KINDS { if KIND_ID[i] == name { kind = i.to_u8() } }
+            p.moves.push(Span { kind, from: q.field("from")?.as_i64()?, to: q.field("to")?.as_i64()? })
+        }
+    } else {
+        let at: i64 = 0
+        for m in p.seq {
+            p.moves.push(Span { kind: m.kind, from: at, to: at + m.beats() })
+            at += m.beats()
+        }
+    }
+    if c.opt_field("halves")? is .Some(list) {
+        while list.next_elem()? is .Some(q) {
+            let at = q.index(0)?.as_i64()?
+            let hit = Answer {}
+            if r.opt_field("between")? is .Some(b) && b.opt_field("${at}")? is .Some(x) { hit = read_answer(x)? }
+            p.halves.push(Half { at, pad: pad_named(q.index(1)?.as_str()?) ?? C, hit: move hit })
+        }
+    }
+    if c.opt_field("holds")? is .Some(list) {
+        p.style.holds = true
+        while list.next_elem()? is .Some(q) { p.holds.push((q.index(0)?.as_i64()?, q.index(1)?.as_i64()?)) }
+    }
+    if r.opt_field("lets")? is .Some(list) { while list.next_field()? is .Some(f) { p.lets.push((whole(f.key_str()?, 0), f.value.index(1)?.as_str()? == "good")) } }
+    if c.opt_field("slides")? is .Some(list) {
+        while list.next_elem()? is .Some(q) {
+            let dirs = q.index(2)?
+            let g = Glided { at: q.index(0)?.as_i64()?, beats: q.index(1)?.as_i64()?, dir: dirs.index(0)?.as_i64()?, thumbs: 0, landed: -1 }
+            while dirs.next_elem()? is .Some(_) { g.thumbs += 1 }
+            if r.opt_field("slid")? is .Some(s) && s.opt_i64("${g.at}")? is .Some(n) { g.landed = n }
+            p.slides.push(g)
+        }
+    }
+    p.end = p.beats
+    if !r.bool_or("finished", false)? { while p.end > 0 && !p.hits[(p.end - 1).to_u64()].seen { p.end -= 1 } }
+    p.cut(song)
+    p
+}
+
+/// Cut the run into parts of up to two bars, never across a section of the song.
+fn Past.cut(mut p: Past, song: Song) {
+    let marks = song.landmarks()
+    for m in p.moves {
+        if m.from >= p.end { break }
+        let q = Span { to: std.num.min(m.to, p.end), ..m }
+        let bar = (p.start / 2 + q.from) / 4
+        let section: u64 = 0
+        for i in 0..marks.len() { if marks[i].1 <= bar { section = i } }
+        let n = p.parts.len()
+        if n == 0 || p.parts[n - 1].section != section || q.to - p.parts[n - 1].from > 8 {
+            p.parts.push(Stretch { from: q.from, to: q.to, moves: [q], section })
+            continue
+        }
+        let k = p.parts[n - 1].moves.len()
+        let last = p.parts[n - 1].moves[k - 1]
+        if last.kind == q.kind && (q.kind == TAP || q.kind == DOUBLE || q.kind == REST) { p.parts[n - 1].moves[k - 1].to = q.to } else { p.parts[n - 1].moves.push(q) }
+        p.parts[n - 1].to = q.to
+    }
+    let kept: Vec<Stretch> = []
+    for s in p.parts {
+        let any = false
+        for m in s.moves { if m.kind != REST { any = true } }
+        if any { kept.push(s.clone()) }
+    }
+    p.parts = move kept
+}
+
+fn Past.time(p: Past, s: Song, beat: i64) -> f64 { s.time(p.start + beat * 2) }
+
+/// A beat counts as missed when a pad on it never got its tap.
+fn Past.missed(p: Past, from: i64, to: i64) -> i64 {
+    let n: i64 = 0
+    for i in std.num.max(0i64, from)..std.num.min(to, p.beats) {
+        let k = i.to_u64()
+        if p.hits[k].seen && p.hits[k].ms.len() < p.asked[k].count() { n += 1 }
+    }
+    for h in p.halves { if h.at >= from && h.at < to && h.hit.seen && h.hit.ms.is_empty() { n += 1 } }
+    n
+}
+
+fn parts_label(moves: [Span]) -> str {
+    let names: Vec<str> = []
+    for m in moves {
+        let name = PART_NAME[m.kind.to_u64()].clone()
+        if m.kind != REST && !names.contains(name) { names.push(move name) }
+    }
+    if names.is_empty() { return "Rest" }
+    "${names[0]}${if names.len() > 1 { " + ${names[1]}" } else { "" }}${if names.len() > 2 { " +${names.len() - 2}" } else { "" }}"
+}
+
+fn Past.pick(p: Past, part: u64, last: u64, end: bool) -> Pick { Pick { part, last, end, from: p.parts[part].from, to: if end { p.beats } else { p.parts[last].to } } }
+fn Past.inside(p: Past, s: Pick) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for m in p.moves { if m.from < s.to && m.to > s.from && m.kind != REST { out.push(m) } }
+    out
+}
+fn Past.title(p: Past, s: Pick) -> str {
+    if s.end { return "${parts_label(p.parts[s.part].moves)} → the end" }
+    if s.last > s.part { return "${parts_label(p.parts[s.part].moves)} → ${parts_label(p.parts[s.last].moves)}" }
+    parts_label(p.inside(s))
+}
+
+// ---------- Pictures ----------
+
+fn card_xy(p: u8) -> (f64, f64) {
+    if p >= 6 { return (50.0, 50.0) }
+    let a = p.to_f64() * std.f64.PI / 3.0
+    (50.0 + 32.0 * std.f64.cos(a), 50.0 + 32.0 * std.f64.sin(a))
+}
+fn dot(p: (f64, f64), r: f64, rest: str) -> str { "<circle cx='${px(p.0)}' cy='${px(p.1)}' r='${px(r)}' ${rest}/>" }
+fn wheel(r: f64) -> str {
+    let s = "<circle cx='50' cy='50' r='46' class='rtRim'/>"
+    for p in 0..7u8 { s.push(dot(card_xy(p), r, "class='rtPad'")) }
+    s
+}
+
+fn Past.mini(p: Past, from: i64, to: i64) -> str {
+    let dots = ""
+    let path = ""
+    let n: u64 = 0
+    for i in from..to {
+        let q = p.asked[i.to_u64()]
+        if q.a == NONE { continue }
+        let hit = p.hits[i.to_u64()]
+        let class = if hit.seen && hit.ms.len() < q.count() { "class='rtMiss'" } else if q.kind == THROW || q.kind == CATCH { "class='rtGrip'" } else if q.kind != PLAIN { "class='rtSlide'" } else { "class='rtHit'" }
+        let a = card_xy(q.a)
+        if q.b != NONE {
+            let b = card_xy(q.b)
+            dots.push("<line x1='${px(a.0)}' y1='${px(a.1)}' x2='${px(b.0)}' y2='${px(b.1)}' class='rtDbl'/>${dot(b, 9.0, class)}")
+        } else {
+            path.push("${px(a.0)},${px(a.1)} ")
+            n += 1
+        }
+        dots.push(dot(a, 9.0, class))
+    }
+    "<svg viewBox='0 0 100 100' aria-hidden='true'>${wheel(5.0)}${if n > 1 { "<polyline points='${path}' class='rtPath'/>" } else { "" }}${dots}</svg>"
+}
+
+/// The picked stretch at song second `t`: rings closing on each circle, and your own taps where you made them.
+fn Past.live(p: Past, song: Song, s: Pick, t: f64) -> str {
+    let out = ""
+    let beat = song.beat()
+    for i in s.from..std.num.min(s.to, p.beats) {
+        let q = p.asked[i.to_u64()]
+        if q.a == NONE { continue }
+        let long: i64 = 0
+        for h in p.holds { if h.0 == i { long = h.1 } }
+        let ink = if q.kind == THROW || q.kind == CATCH { "#ff75b3" } else if q.kind != PLAIN { "#3fe6ff" } else if long > 0 { "#c08cff" } else { "#ffd27a" }
+        p.ghost(mut out, t, p.time(song, i), beat, q.a, 0, p.hits[i.to_u64()], ink, long)
+        if q.b != NONE { p.ghost(mut out, t, p.time(song, i), beat, q.b, 1, p.hits[i.to_u64()], ink, long) }
+    }
+    for h in p.halves { if h.at >= s.from && h.at < s.to - 1 { p.ghost(mut out, t, song.time(p.start + h.at * 2 + 1), beat, h.pad, 0, h.hit, "#ffd27a", 0) } }
+    // The ball of a slide runs round the rim, like in the game.
+    for g in p.slides {
+        let u = (t - p.time(song, g.at)) / (g.beats.to_f64() * beat)
+        if g.at < s.from || g.at + g.beats >= std.num.min(s.to, p.beats) || u < 0.0 || u > 1.0 { continue }
+        let (from, to) = (p.asked[g.at.to_u64()], p.asked[(g.at + g.beats).to_u64()])
+        for k in 0..g.thumbs {
+            let dir = if k == 0 { g.dir } else { 0 - g.dir }
+            let (a, z) = if k == 0 { (from.a, to.a) } else { (from.b, to.b) }
+            if a >= 6 || z >= 6 { continue }
+            let steps = std.i64.rem_floor((z.to_i64() - a.to_i64()) * dir, 6)
+            let at = (a.to_f64() + (dir * steps).to_f64() * u) * std.f64.PI / 3.0
+            out.push(dot((50.0 + 32.0 * std.f64.cos(at), 50.0 + 32.0 * std.f64.sin(at)), 6.0, "fill='#fff' stroke='#3fe6ff' stroke-width='3'"))
+        }
+    }
+    out
+}
+
+fn Past.ghost(p: Past, mut out: str, t: f64, due: f64, beat: f64, pad: u8, j: u64, hit: Answer, ink: str, long: i64) {
+    let left = due - t
+    let len = long.to_f64() * beat
+    if left > beat || left < -0.45 - len { return }
+    let at = card_xy(pad)
+    if left > 0.0 { out.push(dot(at, 9.0 + left / beat * 13.0, "fill='none' stroke='${ink}' stroke-width='2' opacity='${px(1.0 - left / beat * 0.75)}'")) }
+    if long > 0 && left <= 0.0 && left > 0.0 - len {
+        out.push(dot(at, 11.0, "fill='none' stroke='${ink}' stroke-width='3'"))
+        out.push(dot(at, 11.0 + (1.0 + left / len) * 13.0, "fill='none' stroke='${ink}' stroke-width='2'"))
+    }
+    if j >= hit.ms.len() {
+        // A miss shows as a hollow red ring.
+        if left <= 0.0 && hit.seen { out.push(dot(at, 10.0, "fill='none' stroke='#ff6b78' stroke-width='3' opacity='${px(std.num.max(0.0, 1.0 + left / 0.45))}'")) }
+        return
+    }
+    let age = t - due - hit.ms[j].to_f64() / 1000.0
+    if age >= 0.0 && age < 0.3 { out.push(dot(at, 9.0 + age * 18.0, "fill='${ink}' opacity='${px(1.0 - age / 0.3)}'")) }
+}
+
+// ---------- The card ----------
+
+fn rt(act: str, i: i64, label: str, on: bool) -> str { "<button data-rt='${act}' data-i='${i}' class='${if on { "on" } else { "" }}' aria-pressed='${on}'>${label}</button>" }
+fn rt_do(act: str, i: i64, label: str, ok: bool) -> str { "<button data-rt='${act}' data-i='${i}'${if ok { "" } else { " disabled" }}>${label}</button>" }
+
+/// Plays that have not reached the server, when something is in the way.
+pub fn App.waiting_html(a: App) -> str {
+    let n: u64 = 0
+    for e in a.log.entries { if e.sent != e.rev && !e.slim { n += 1 } }
+    if n == 0 || a.log.sync.is_empty() || a.log.sync.starts_with("All plays") { return "" }
+    let what = if a.log.sync.starts_with("Pair") { "Pair this browser from the playtime dashboard on your Mac, then reopen this page." } else if a.log.sync.starts_with("Sign") { "Sign in again to send them." } else { "They send once the server is reachable." }
+    "<b>${n} play${if n == 1 { " is" } else { "s are" }} only on this device.</b> ${what}"
+}
+
+fn App.card_body(a: App, c: Card) -> str {
+    let .Some(i) = a.log.find(c.id) else { return "" }
+    let e = a.log.entries[i]
+    let song = a.track()
+    let marks = song.landmarks()
+    let v = e.verdict
+    let h = "<div class='rtTop'><small>${esc(song.name)} · ${esc(e.label)}${if c.past.style.pace { " · Match song" } else { "" }}${if e.proto.is_empty() { "" } else { " · ${esc(e.proto)}" }}</small>${if v == 0 { "<button data-rt='skip' data-i='0'>Skip</button>" } else { "" }}</div>"
+    h.push("<p class='plWait' id='plWait' role='status'>${a.waiting_html()}</p><h1>How was that?</h1><p class='rtSum'>${e.summary}</p>")
+    h.push("<div class='rtVerdict'>${rt("verdict", 1, "<span>👍</span>Keep", v == 1)}${rt("verdict", 2, "<span>😐</span>Meh", v == 2)}${rt("verdict", 3, "<span>👎</span>Kill", v == 3)}</div>")
+    if v > 0 {
+        h.push("<div class='rtWhy'>")
+        // What went right comes first, unless it was a kill.
+        let order: [u64; 9] = if v == 3 { [2, 3, 4, 5, 6, 7, 8, 0, 1] } else { [0, 1, 2, 3, 4, 5, 6, 7, 8] }
+        for k in order { h.push(rt("reason", k.to_i64(), REASONS[k].1, (e.reasons >> k.to_u32()) & 1u32 == 1)) }
+        h.push("${rt("note", 0, if e.note.is_empty() { "✎ Note" } else { "✎ ${esc(clip(e.note, 40))}" }, !e.note.is_empty())}</div>")
+        if a.log.previous(i) is .Some(k) {
+            h.push("<div class='rtVs'><small>Better than the one before? ${esc(a.log.entries[k].label)}</small><div>${rt("vs", 1, "That one", e.pick == 1)}${rt("vs", 2, "Same", e.pick == 2)}${rt("vs", 3, "This one", e.pick == 3)}</div></div>")
+        }
+    }
+    if c.past.parts.is_empty() { return h }
+    h.push("<h2>Which parts?</h2><p>Tap one to play it, watch it or rate it. Stretch it to hear how parts flow.</p><div class='rtParts'>")
+    let section: i64 = -1
+    for k in 0..c.past.parts.len() {
+        let p = c.past.parts[k]
+        let first = p.section.to_i64() != section
+        section = p.section.to_i64()
+        let (like, not, noted) = (false, false, false)
+        for m in e.marks {
+            if m.from >= p.to || m.to <= p.from { continue }
+            if m.like == 1 { like = true }
+            if m.like == 2 { not = true }
+            if !m.note.is_empty() { noted = true }
+        }
+        let here = c.sel is .Some(s) && k >= s.part && (s.end || k <= s.last)
+        let miss = c.past.missed(p.from, p.to)
+        h.push("<button data-rt='part' data-i='${k}'${if c.sel is .Some(s) && s.part == k { " id='rtSel'" } else { "" }} class='rtPart${if here { " sel" } else { "" }}${if like { " like" } else { "" }}${if not { " not" } else { "" }}'><u>${if first { marks[p.section].0.clone() } else { "" }}</u>${c.past.mini(p.from, p.to)}")
+        h.push("<b>${parts_label(p.moves)}</b><small>${clock(c.past.time(song, p.from))}${if miss > 0 { " · <i>${miss} missed</i>" } else { "" }}</small>")
+        if like || not || noted { h.push("<em>${if like { "👍" } else { "" }}${if not { "👎" } else { "" }}${if noted { "✎" } else { "" }}</em>") }
+        h.push("</button>")
+    }
+    h.push("</div>")
+    h
+}
+
+fn Entry.mark_at(e: Entry, s: Pick) -> Option<u64> {
+    for i in 0..e.marks.len() { if e.marks[i].from == s.from && e.marks[i].to == s.to { return .Some(i) } }
+    .None
+}
+
+fn play_label(on: bool) -> str { if on { "■<small>Stop</small>" } else { "👀<small>Watch</small>" } }
+
+fn App.card_sheet(a: App, c: Card) -> str {
+    let .Some(s) = c.sel else { return "" }
+    let .Some(i) = a.log.find(c.id) else { return "" }
+    let e = a.log.entries[i]
+    let p = c.past
+    let miss = p.missed(s.from, s.to)
+    let about = "${clock(p.time(a.track(), s.from))} · ${if miss > 0 { "${miss} missed" } else { "all hit" }}"
+    let (good, all) = (0i64, 0i64)
+    for q in p.lets {
+        if q.0 < s.from || q.0 >= s.to { continue }
+        all += 1
+        if q.1 { good += 1 }
+    }
+    if all > 0 { about.push(" · ${good}/${all} holds") }
+    good = 0
+    all = 0
+    for g in p.slides {
+        if g.at < s.from || g.at >= s.to || g.landed < 0 { continue }
+        all += 1
+        if g.landed >= g.thumbs { good += 1 }
+    }
+    if all > 0 { about.push(" · ${good}/${all} slides") }
+    let tried: i64 = -1
+    for t in e.tries { if t.from == s.from && t.to == s.to { tried = t.missed } }
+    if tried >= 0 { about.push(" · again: ${if tried > 0 { "${tried} missed" } else { "all hit" }}") }
+    let h = "<div class='rtStage'><svg viewBox='0 0 100 100'>${wheel(9.0)}<g id='rtLive'></g></svg><div><b>${p.title(s)}</b><small id='rtNote'>${if c.note.is_empty() { about } else { c.note }}</small>"
+    let part = p.parts[s.part]
+    let moves: Vec<Span> = []
+    let mixed = false
+    for m in part.moves {
+        if m.kind == REST { continue }
+        if !moves.is_empty() && moves[0].kind != m.kind { mixed = true }
+        moves.push(m)
+    }
+    if !s.end && s.last == s.part && mixed {
+        let every = s.from == part.from && s.to == part.to
+        h.push("<div class='rtMoves'>${rt("move", -1, "All", every)}")
+        for k in 0..moves.len() { h.push(rt("move", k.to_i64(), PART_NAME[moves[k].kind.to_u64()], !every && moves[k].from == s.from && moves[k].to == s.to)) }
+        h.push("</div>")
+    }
+    h.push("</div><button data-rt='unsel' data-i='0' aria-label='Close this part'>✕</button></div>")
+    h.push("<div class='rtStretch'>${rt_do("stretch", 0, "+ Before", s.part > 0)}${rt_do("stretch", 1, "+ After", !s.end && s.last + 1 < p.parts.len())}${rt("stretch", 2, "To the end", s.end)}</div>")
+    let (like, note): (u8, str) = if e.mark_at(s) is .Some(k) { (e.marks[k].like, e.marks[k].note.clone()) } else { (0, "") }
+    h.push("<div class='rtMark'><button data-rt='try' data-i='0' class='primary'>▶<small>Play it</small></button><button data-rt='replay' data-i='0' id='rtPlay'>${play_label(c.again.is_some())}</button>")
+    h.push("${rt("mark", 1, "👍<small>Liked</small>", like == 1)}${rt("mark", 2, "👎<small>Didn’t like</small>", like == 2)}</div>")
+    h.push("<textarea id='rtPartNote' rows='1' maxlength='300' enterkeyhint='done' aria-label='Note on this part' placeholder='Add a note on this part'>${esc(note)}</textarea>")
+    h
+}
+
+fn App.fresh_map(a: App) -> bool { a.page == QUICK || (a.page == EDITOR && (a.ed.made.action == "shuffle" || a.ed.made.action == "whole")) }
+
+fn App.card_dock(a: App, c: Card) -> str {
+    let .Some(i) = a.log.find(c.id) else { return "" }
+    let ok = a.log.entries[i].verdict > 0
+    let next = if a.fresh_map() { rt_do("next", 0, "🎲 New map", ok) } else if a.page == DRILLS { rt_do("next", 0, "Next move", ok) } else if a.page == RINGS { rt_do("next", 0, "Next ring", ok) } else { "" }
+    "${rt_do("again", 0, "↻ Again", ok)}${next}<button data-rt='done' data-i='0' class='primary'${if ok { "" } else { " disabled" }}>${if ok { "Done" } else { "Rate it first" }}</button>"
+}
+
+/// The whole card, laid over the page it belongs to.
+pub fn App.rating_html(a: App) -> str {
+    if a.card.id.is_empty() { return "" }
+    let c = a.card
+    "<section id='rate' class='${if c.sel.is_some() { "picking" } else { "" }}' role='dialog' aria-label='Rate that run'><div id='rtBody'>${a.card_body(c)}</div><div id='rtFoot'><div id='rtSheet'>${a.card_sheet(c)}</div><div id='rtDock'>${a.card_dock(c)}</div></div></section>"
+}
+
+fn App.draw_card(mut a: App, body: bool, sheet: bool) {
+    if a.card.id.is_empty() { return }
+    let c = a.card
+    if body { a.tell(["html", "rtBody", a.card_body(c)]) }
+    if sheet { a.tell(["html", "rtSheet", a.card_sheet(c)]) }
+    a.tell(["html", "rtDock", a.card_dock(c)])
+    a.tell(["class", "rate", "picking", if c.sel.is_some() { "1" } else { "" }])
+}
+
+/// Open the card for a logged run. Nothing happens for a run too old to have kept its details.
+pub fn App.open_card(mut a: App, id: str) {
+    let .Some(i) = a.log.find(id) else { return }
+    let e = a.log.entries[i]
+    if e.slim || e.song != a.track().id { return }
+    let song = a.track()
+    let past: Option<Past> = try { Option.Some(read_past(e.core, song)?) } catch { std.json.Bad { .. } => Option<Past>.None }
+    let .Some(p) = past else { return }
+    a.card = Card { id: id.clone(), past: move p }
+}
+
+fn App.close_card(mut a: App) {
+    a.stop_again()
+    a.card = Card {}
+}
+
+/// Change the picked part's mark. A mark with no thumb and no note goes away.
+fn App.set_mark(mut a: App, like: i64, note: Option<str>) {
+    if a.card.id.is_empty() { return }
+    let c = a.card
+    let .Some(s) = c.sel else { return }
+    let .Some(i) = a.log.find(c.id) else { return }
+    let kinds: Vec<str> = []
+    for m in c.past.inside(s) { kinds.push("\"${KIND_ID[m.kind.to_u64()]}\"") }
+    let pads: Vec<str> = []
+    for k in s.from..std.num.min(s.to, c.past.beats) { pads.push("\"${c.past.texts[k.to_u64()]}\"") }
+    let m = Judged { from: s.from, to: s.to, moves: "[${std.text.join(kinds, ",")}]", pads: "[${std.text.join(pads, ",")}]", missed: c.past.missed(s.from, s.to) }
+    if a.log.entries[i].mark_at(s) is .Some(k) {
+        m.like = a.log.entries[i].marks[k].like
+        m.note = a.log.entries[i].marks[k].note.clone()
+        forget(mut a.log.entries[i].marks, k)
+    }
+    if like >= 0 { m.like = if m.like.to_i64() == like { 0 } else { like.to_u8() } }
+    if note is .Some(t) { m.note = clip(t.trim(), 300) }
+    if m.like != 0 || !m.note.is_empty() {
+        let at: u64 = 0
+        for q in a.log.entries[i].marks { if q.from < m.from || (q.from == m.from && q.to < m.to) { at += 1 } }
+        let list = a.log.entries[i].marks.slice(0, at)
+        list.push(move m)
+        for k in at..a.log.entries[i].marks.len() { list.push(a.log.entries[i].marks[k].clone()) }
+        a.log.entries[i].marks = move list
+    }
+    a.rated(i)
+}
+
+pub fn App.card_event(mut a: App, e: Event2) {
+    if a.card.id.is_empty() { return }
+    if e.kind == "input" {
+        // Saved as you type, so closing the card or locking the phone loses nothing.
+        a.set_mark(-1, .Some(e.value.clone()))
+        a.draw_card(true, false)
+        return
+    }
+    let i = std.num.max(0i64, e.i).to_u64()
+    let parts = a.card.past.parts.len()
+    let sel = a.card.sel
+    match e.act {
+        "verdict" | "reason" | "vs" | "note" => {
+            a.rate(e)
+            a.draw_card(true, false)
+        }
+        "part" => if i < parts {
+            a.card.sel = .Some(a.card.past.pick(i, i, false))
+            a.watch_part()
+        }
+        "move" => if sel is .Some(s) {
+            let q = a.card.past.pick(s.part, s.part, false)
+            let n: i64 = 0
+            for m in a.card.past.parts[s.part].moves {
+                if m.kind == REST { continue }
+                if n == e.i {
+                    q.from = m.from
+                    q.to = m.to
+                }
+                n += 1
+            }
+            a.card.sel = .Some(q)
+            a.watch_part()
+        }
+        "stretch" => if sel is .Some(s) {
+            a.stop_again()
+            a.card.note = ""
+            let part = if e.i == 0 && s.part > 0 { s.part - 1 } else { s.part }
+            let last = if e.i == 1 { std.num.min(parts - 1, s.last + 1) } else { s.last }
+            a.card.sel = .Some(a.card.past.pick(part, last, if e.i == 2 { !s.end } else { s.end }))
+            a.draw_card(true, true)
+        }
+        "unsel" => {
+            a.stop_again()
+            a.card.sel = .None
+            a.draw_card(true, true)
+        }
+        "mark" => {
+            a.set_mark(std.num.clamp(e.i, 1, 2), .None)
+            a.draw_card(true, true)
+        }
+        "replay" => if a.card.again.is_some() { a.stop_again() } else { a.watch_part() }
+        "try" => a.try_part()
+        "skip" | "done" => {
+            if e.act == "skip" && a.log.find(a.card.id) is .Some(k) {
+                a.log.entries[k].skip = true
+                a.save_log()
+            }
+            a.close_card()
+            a.show(false)
+        }
+        "again" => {
+            a.close_card()
+            a.play_encore()
+        }
+        "next" => {
+            a.close_card()
+            if a.page == DRILLS { a.play_drill(((a.drill ?? 0u64) + 1) % 12) } else if a.page == RINGS { a.next_ring() } else if a.page == QUICK { if a.quick_shuffle() { a.quick_play() } else { a.show(false) } } else {
+                a.roll_now(if a.ed.made.action == "whole" { WHOLE } else { SHUFFLE })
+                a.play_sequence()
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------- Hear and see it again ----------
+
+fn App.watch_part(mut a: App) {
+    a.stop_again()
+    let song = a.track()
+    let .Some(s) = a.card.sel else { return }
+    a.card.note = ""
+    a.card.again = .Some(Again { from: std.num.max(0.0, a.card.past.time(song, s.from) - song.beat()), to: a.card.past.time(song, s.to - 1) + 0.8 * song.beat() })
+    a.draw_card(true, true)
+    a.tell(["near", "rtSel"])
+    a.busy = TO_REPLAY
+    a.tell(["load", song.file])
+}
+
+pub fn App.replay_ready(mut a: App) {
+    if a.card.again is .Some(g) {
+        a.card.again = .Some(Again { going: true, ..g })
+        a.tell(["start", "${g.from}"])
+    }
+}
+
+pub fn App.replay_failed(mut a: App) {
+    a.card.again = .None
+    a.card.note = "No sound right now. Check your connection and try again."
+    a.draw_card(false, true)
+}
+
+pub fn App.stop_again(mut a: App) {
+    if a.card.again.is_none() { return }
+    a.card.again = .None
+    a.tell(["silence"])
+    a.tell(["html", "rtLive", ""])
+    a.tell(["html", "rtPlay", play_label(false)])
+}
+
+pub fn App.replay_frame(mut a: App, heard: f64) {
+    if a.card.id.is_empty() { return }
+    let c = a.card
+    let .Some(g) = c.again else { return }
+    let .Some(s) = c.sel else { return }
+    if !g.going || heard < 0.0 { return }
+    if heard >= g.to {
+        a.stop_again()
+        return
+    }
+    let picture = c.past.live(a.track(), s, heard)
+    a.tell(["html", "rtLive", picture])
+}
+
+// ---------- Play a part again ----------
+
+fn App.try_part(mut a: App) {
+    a.stop_again()
+    if a.card.id.is_empty() { return }
+    let c = a.card
+    let .Some(s) = c.sel else { return }
+    let p = c.past
+    let last = std.num.min(a.track().beats() * 2 - 2, p.start + 2 * (s.to - 1))
+    let plan = Plan { moves: p.seq.clone(), start: p.start, excerpt: .Some((p.start + 2 * s.from, last)), level: p.level, style: p.style, fill: p.fill, tune: .Some(p.tune) }
+    a.trying = .Some(Trying { id: c.id.clone(), sel: s })
+    a.card = Card {}
+    a.log.pending = .None
+    a.play(move plan)
+}
+
+/// Back from playing a part again. The try is kept on the run it belongs to; it is not a play of its own.
+pub fn App.tried(mut a: App, r: Option<Run>) {
+    let .Some(t) = std.mem.take(mut a.trying) else { return }
+    a.open_card(t.id)
+    let made: Option<Tried> = .None
+    if !a.card.id.is_empty() {
+        a.card.sel = .Some(t.sel)
+        if r is .Some(q) { made = a.card.past.score_try(q, t.sel, a.epoch) }
+    }
+    if made is .Some(m) && a.log.find(t.id) is .Some(i) {
+        a.log.entries[i].tries.push(m.clone())
+        if a.log.entries[i].tries.len() > 30 { forget(mut a.log.entries[i].tries, 0) }
+        a.rated(i)
+    }
+    a.show(false)
+    a.tell(["near", "rtSel"])
+}
+
+fn Past.score_try(p: Past, r: Run, s: Pick, at: i64) -> Option<Tried> {
+    let first = p.start + 2 * s.from
+    let hits: Vec<str> = []
+    for _ in s.from..s.to { hits.push("null") }
+    let (seen, missed) = (0i64, 0i64)
+    for g in r.groups {
+        if g.errors.is_empty() && r.still_open(g.slot) { continue }
+        let i = (g.slot - first) / 2
+        if g.slot < first || i >= hits.len().to_i64() { continue }
+        if (g.slot - first) % 2 != 0 {
+            if g.errors.is_empty() { missed += 1 }
+            continue
+        }
+        seen += 1
+        hits[i.to_u64()] = numbers(g.errors)
+        let k = (s.from + i).to_u64()
+        if k < p.asked.len() && g.errors.len() < p.asked[k].count() { missed += 1 }
+    }
+    // A try you stopped before it got going says nothing.
+    if seen < std.num.min(2i64, s.to - s.from) { return .None }
+    .Some(Tried { from: s.from, to: s.to, missed, raw: "{\"from\":${s.from},\"to\":${s.to},\"at\":${at},\"missed\":${missed},\"hits\":[${std.text.join(hits, ",")}]}" })
+}
+
+test "a run cuts into parts that cover it, and a clean run has no misses" {
+    let a = App.new(3)
+    a.page = QUICK
+    a.epoch = 5
+    assert a.quick_shuffle()
+    let (src, plan) = a.quick_plan()
+    a.log_start(src, plan)
+    let song = a.track()
+    let chart = a.lay_chart(plan)
+    let r = Run.begin(song, a.tune(), move chart, 1, 0.0, plan.excerpt, 0)
+    let _ = play_out(mut r, 2)
+    assert a.log_finish(r, EXCERPT)
+    a.open_card(a.log.shown.clone())
+    let c = a.card.clone()
+    let at: i64 = 0
+    for p in c.past.parts {
+        assert p.from >= at && p.to > p.from
+        at = p.to
+    }
+    assert c.past.parts.len() > 10 && c.past.missed(0, c.past.beats) == r.misses
+    a.card_event(Event2 { kind: "click", act: "part", i: 2 })
+    a.card_event(Event2 { kind: "click", act: "mark", i: 1 })
+    a.card_event(Event2 { kind: "input", value: "nice \"one\"" })
+    let o = std.bytes.Bytes.new()
+    a.log.entries[0].write(mut o)
+    let back = try { read_entry(std.json.Cursor.new(text_of(o)))? } catch { std.json.Bad { .. } => { assert false } }
+    assert back.marks.len() == 1 && back.marks[0].like == 1 && back.marks[0].note == "nice \"one\""
+}

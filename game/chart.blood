@@ -1,0 +1,339 @@
+/// The Lab's own chart: a song's section plan plus the 26 tuning values become one event per beat.
+/// Ported from compose() and arrangeFlow() in the earlier JavaScript version.
+namespace ring
+
+// Tuning values, in the order shared mix links store them.
+pub const DENSITY: u64 = 0
+pub const PASSES: u64 = 1
+pub const SIDE: u64 = 2
+pub const STREAK: u64 = 3
+pub const DOUBLES: u64 = 4
+pub const LEAD_IN: u64 = 5
+pub const FINAL: u64 = 6
+pub const SPACING: u64 = 7
+pub const BREAKS: u64 = 8
+pub const PATTERN: u64 = 9
+pub const FLICK: u64 = 10
+pub const AIM: u64 = 11
+pub const SLAM: u64 = 12
+pub const CATCH_POWER: u64 = 13
+pub const SINGLE: u64 = 14
+pub const ENTRY: u64 = 15
+pub const EXIT: u64 = 16
+pub const FOLLOW: u64 = 17
+pub const AXIS: u64 = 18
+pub const SECTION: u64 = 19
+pub const RESTS: u64 = 20
+pub const SHAPE: u64 = 21
+pub const WINDOW: u64 = 22
+pub const SPRING: u64 = 23
+pub const DAMPING: u64 = 24
+pub const FLASH: u64 = 25
+pub const TUNES: u64 = 26
+
+pub const DEFAULT_TUNE: [i64; 26] = [100, 3, 0, 1, 100, 1, 1, 1, 2, 0, 105, 35, 100, 100, 100, 0, 0, 0, 0, 0, 0, 0, 120, 100, 100, 170]
+
+/// One beat of the chart. `fill` is how many milliseconds a slow dot takes to fill, 0 for the usual.
+@derive(Copy)
+pub struct Event {
+    a: u8, b: u8 = NONE, kind: u8 = PLAIN, rest: bool = false
+    power: i64 = 0, fill: f64 = 0.0, chained: bool = false, flow: bool = false, paused: bool = false
+    turn: i64 = 0, hold: i64 = 0 // a slide's length in beats, negative for counterclockwise; a hold's length in beats
+    half: u8 = NONE // a single tap halfway to the next beat
+    slow: bool = false, of: i64 = -1, look: u8 = 0, run: i64 = -1, styled: bool = false // where it came from, for played.blood
+}
+pub fn Event.both(e: Event) -> bool { e.b != NONE }
+pub fn Event.has(e: Event, p: u8) -> bool { p != C && p != NONE && (e.a == p || e.b == p) }
+fn Event.put(mut e: Event, p: (u8, u8)) {
+    e.a = p.0
+    e.b = p.1
+}
+
+/// Everything the composer needs to know about each bar.
+@derive(Copy)
+struct Bar { style: u8, k: i64, energy: i64 }
+
+fn bars_of(s: Song) -> Vec<Bar> {
+    let out: Vec<Bar> = []
+    for i in 0..s.parts {
+        for k in 0..s.plan[i].bars { out.push(Bar { style: s.plan[i].style, k, energy: s.plan[i].energy }) }
+    }
+    out
+}
+
+/// Two bars (or `breaks`) before a drop, doubles pause.
+fn is_break(bars: [Bar], breaks: i64, bar: i64) -> bool {
+    if bar >= 0 && bar < bars.len().to_i64() && bars[bar.to_u64()].energy == 2 { return false }
+    for d in 1..=breaks {
+        let at = bar + d
+        if at >= 0 && at < bars.len().to_i64() && bars[at.to_u64()].energy == 2 { return true }
+    }
+    false
+}
+
+pub fn Song.on_break(s: Song, breaks: i64, bar: i64) -> bool { is_break(bars_of(s), breaks, bar) }
+
+const STYLE_SWING: u8 = 0
+const STYLE_CIRCLE: u8 = 1
+const STYLE_SNAP: u8 = 2
+const STYLE_HOOK: u8 = 3
+const STYLE_LOW: u8 = 4
+
+fn movement(style: u8, k: i64, q: i64) -> (u8, u8) {
+    let odd = k % 2 == 1
+    match style {
+        0 => {
+            if q == 1 { return if k % 4 < 2 { (BL, BR) } else { (TL, TR) } }
+            let right = if q == 2 { !odd } else { odd }
+            (if right { R } else { L }, NONE)
+        }
+        1 => {
+            let t = (k * 4 + q) % 32
+            let s = if t < 16 { t } else { 36 - t }
+            let p = turned(TR, s)
+            if q == 1 { (p, opposite(p)) } else { (p, NONE) }
+        }
+        2 => match q {
+            1 => if odd { (BL, BR) } else { (TL, TR) }
+            3 => (if odd { TL } else { BR }, NONE)
+            _ => (C, NONE)
+        }
+        4 => match q {
+            1 => (BL, BR)
+            3 => (if odd { BL } else { BR }, NONE)
+            _ => (C, NONE)
+        }
+        _ => {
+            let usual = k % 4 < 3
+            let p = match q {
+                0 => (C, NONE)
+                1 => if usual { (L, R) } else { (TL, BR) }
+                2 => (if usual { BR } else { R }, NONE)
+                _ => (if usual { R } else { TR }, NONE)
+            }
+            if k % 8 < 4 { p } else { (flipped(p.0), flipped(p.1)) }
+        }
+    }
+}
+
+/// `percent` of `n` items, spread evenly.
+fn spread(n: u64, percent: i64) -> Vec<bool> {
+    let keep: Vec<bool> = []
+    for _ in 0..n { keep.push(false) }
+    let want = (n.to_f64() * percent.to_f64() / 100.0 + 0.5).floor().to_u64()
+    for i in 0..want { keep[(i.to_f64() * n.to_f64() / want.to_f64()).floor().to_u64()] = true }
+    keep
+}
+
+/// Bars that can hold a rally. The two hand-made references keep their own lists.
+fn rally_bars(s: Song, bars: [Bar], section: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for bar in 0..bars.len() {
+        if bar < 3 || bar >= bars.len() - 1 || bar % 2 == 0 { continue }
+        let e = bars[bar].energy
+        if std.slice.any(HAND_MADE, { x => x == s.id }) {
+            if bar == 13 || bar == 21 || bar == 33 || bar == 41 { continue }
+        } else {
+            if e == 2 && bars[bar - 1].energy != 2 { continue }
+            if e == 0 && bar % 4 != 3 { continue }
+        }
+        let fits = match section {
+            1 => e == 2
+            2 => e != 2
+            3 => e != 0
+            _ => true
+        }
+        if fits { out.push(bar) }
+    }
+    out
+}
+
+fn put_at(mut chart: Vec<Event>, bars: [Bar], breaks: i64, at: i64, a: u8, b: u8) {
+    if at < 0 || at >= chart.len().to_i64() { return }
+    let i = at.to_u64()
+    if chart[i].kind != PLAIN { return }
+    if b != NONE && is_break(bars, breaks, at / 4) {
+        chart[i].paused = true
+        return
+    }
+    chart[i].flow = true
+    chart[i].a = a
+    chart[i].b = b
+}
+
+/// Apply the transition, throw direction, double placement and spacing choices.
+fn arrange(mut chart: Vec<Event>, bars: [Bar], t: [i64; 26]) {
+    let len = chart.len()
+    let passes = t[PASSES]
+    let breaks = t[BREAKS]
+    let index: i64 = 0
+    for i in 0..len {
+        if chart[i].kind != THROW || chart[i].chained { continue }
+        let n = i.to_i64()
+        let end = n + passes
+        let axis = if t[AXIS] == 3 { index % 3 } else { t[AXIS] }
+        let first = turned(match axis { 0 => R, 1 => TR, _ => BR }, if chart[i].a == L { 3 } else { 0 })
+        let last = turned(first, 3 * passes)
+        if axis != 0 {
+            for k in 0..=passes { chart[(n + k).to_u64()].put((turned(first, 3 * k), NONE)) }
+        }
+        index += 1
+        match t[ENTRY] {
+            1 => put_at(mut chart, bars, breaks, n - 1, C, NONE)
+            2 => {
+                put_at(mut chart, bars, breaks, n - 2, BL, TR)
+                put_at(mut chart, bars, breaks, n - 1, C, NONE)
+            }
+            3 => {
+                put_at(mut chart, bars, breaks, n - 2, C, NONE)
+                put_at(mut chart, bars, breaks, n - 1, TL, BR)
+            }
+            4 => {
+                put_at(mut chart, bars, breaks, n - 2, opposite(first), NONE)
+                put_at(mut chart, bars, breaks, n - 1, C, NONE)
+            }
+            _ => {}
+        }
+        match t[EXIT] {
+            1 => put_at(mut chart, bars, breaks, end + 1, C, NONE)
+            2 => put_at(mut chart, bars, breaks, end + 1, opposite(last), NONE)
+            3 => put_at(mut chart, bars, breaks, end + 1, BL, TR)
+            _ => if axis != 0 { put_at(mut chart, bars, breaks, end + 1, turned(last, 2), NONE) }
+        }
+        match t[FOLLOW] {
+            1 => put_at(mut chart, bars, breaks, end + 2, TL, BR)
+            2 => put_at(mut chart, bars, breaks, end + 2, C, NONE)
+            3 => put_at(mut chart, bars, breaks, end + 2, turned(last, 1), NONE)
+            _ => {}
+        }
+    }
+    let axes: [(u8, u8); 3] = [(BL, TR), (TL, BR), (L, R)]
+    if t[SHAPE] != 0 {
+        let k: u64 = 0
+        for i in 0..len {
+            if !chart[i].both() { continue }
+            chart[i].put(axes[match t[SHAPE] { 1 => 2u64, 2 => k % 2, _ => k % 3 }])
+            k += 1
+        }
+    }
+    if t[SPACING] != 0 { space_out(mut chart, axes) }
+    if t[RESTS] != 0 {
+        for i in 0..len {
+            let e = chart[i]
+            if e.flow || i % 2 == 0 || e.kind != PLAIN || e.both() { continue }
+            if chart[i - 1].kind == CATCH || (i + 1 < len && chart[i + 1].kind == THROW) { continue }
+            let bar = std.num.min(i / 4, bars.len() - 1)
+            if t[RESTS] == 2 || bars[bar].energy == 0 { chart[i].rest = true }
+        }
+    }
+}
+
+fn near(prev: Event, next: Event, p: (u8, u8)) -> bool { prev.has(p.0) || prev.has(p.1) || next.has(p.0) || next.has(p.1) }
+
+/// Move any double that repeats the pad before or after it.
+fn space_out(mut chart: Vec<Event>, axes: [(u8, u8); 3]) {
+    let len = chart.len()
+    let options: [(u8, u8); 9] = [(BL, TR), (TL, BR), (L, R), (TL, R), (L, TR), (L, BR), (BL, R), (TL, TR), (BL, BR)]
+    let quiet = Event { a: NONE }
+    for i in 0..len {
+        if !chart[i].both() { continue }
+        let prev = if i > 0 { chart[i - 1] } else { quiet }
+        let next = if i + 1 < len && !chart[i + 1].both() { chart[i + 1] } else { quiet }
+        if !near(prev, next, (chart[i].a, chart[i].b)) { continue }
+        let done = false
+        for o in options {
+            if near(prev, next, o) { continue }
+            chart[i].put(o)
+            done = true
+            break
+        }
+        if done || !prev.both() { continue }
+        // The double before is in the way too: move both.
+        let before = if i > 1 { chart[i - 2] } else { quiet }
+        for f in 0..3u64 {
+            if before.has(axes[f].0) || before.has(axes[f].1) { continue }
+            for g in 0..3u64 {
+                if g == f || next.has(axes[g].0) || next.has(axes[g].1) { continue }
+                chart[i - 1].put(axes[f])
+                chart[i].put(axes[g])
+                break
+            }
+            break
+        }
+    }
+}
+
+/// The pad the ball is on after `q` passes. Route 1 starts on the right, 2 on the left.
+fn landing(route: u8, q: i64) -> u8 { if (route == 1) == (q % 2 == 0) { R } else { L } }
+
+/// The full chart: one event per beat, plus the closing double.
+pub fn compose(s: Song, t: [i64; 26]) -> Vec<Event> {
+    let bars = bars_of(s)
+    let passes = t[PASSES]
+    // Which bars rally, and from which side: 0 none, 1 from the right, 2 from the left.
+    let rally: Vec<u8> = []
+    for _ in 0..bars.len() + 1 { rally.push(0) }
+    let eligible = rally_bars(s, bars, t[SECTION])
+    let keep = spread(eligible.len(), t[DENSITY])
+    let count: i64 = 0
+    for i in 0..eligible.len() {
+        if !keep[i] { continue }
+        rally[eligible[i]] = if t[SIDE] == 2 || (t[SIDE] == 0 && count % 2 == 1) { 2 } else { 1 }
+        count += 1
+    }
+    let chart: Vec<Event> = []
+    for bar in 0..bars.len() {
+        let here = bars[bar]
+        let route = rally[bar]
+        let exit = if passes == 3 && bar > 0 { rally[bar - 1] } else { 0 }
+        let cut = is_break(bars, t[BREAKS], bar.to_i64())
+        let style = match t[PATTERN] {
+            1 => STYLE_HOOK
+            2 => STYLE_CIRCLE
+            3 => STYLE_LOW
+            4 => STYLE_SWING
+            _ => if here.style == STYLE_HOOK { STYLE_HOOK } else if here.energy == 0 { STYLE_LOW } else { here.style }
+        }
+        for q in 0..4i64 {
+            let finish = route != 0 && q > passes
+            let lead = if t[LEAD_IN] != 0 && !cut && q == 3 { rally[bar + 1] } else { 0 }
+            let pads = if finish {
+                if q == passes + 1 { (if landing(route, passes) == L { TR } else { BL }, NONE) } else { (C, NONE) }
+            } else if lead != 0 {
+                if lead == 1 { (BL, TR) } else { (TL, BR) }
+            } else if route != 0 {
+                (landing(route, q), NONE)
+            } else if exit != 0 && q == 0 {
+                let low = bar % 8 == 0
+                (if exit == 1 { if low { BR } else { TR } } else { if low { BL } else { TL } }, NONE)
+            } else if cut {
+                let odd = here.k % 2 == 1
+                (match q { 1 => if odd { BR } else { BL }, 3 => if odd { BL } else { BR }, _ => C }, NONE)
+            } else {
+                movement(style, here.k, q)
+            }
+            let kind = if route == 0 || finish { PLAIN } else if q < passes { THROW } else { CATCH }
+            chart.push(Event { a: pads.0, b: pads.1, kind, chained: kind != PLAIN && q > 0 })
+        }
+    }
+    chart.push(Event { a: L, b: R })
+    // Thin the ordinary doubles, always keeping the ones that lead into a rally.
+    let last = chart.len() - 1
+    let regular: Vec<u64> = []
+    for i in 0..last { if chart[i].both() && chart[i + 1].kind != THROW { regular.push(i) } }
+    let kept = spread(regular.len(), t[DOUBLES])
+    let at: u64 = 0
+    for i in 0..chart.len() {
+        if !chart[i].both() { continue }
+        let drop = false
+        if i == last {
+            drop = t[FINAL] == 0
+        } else if chart[i + 1].kind != THROW {
+            drop = !kept[at]
+            at += 1
+        }
+        if drop { chart[i].put((if i > 0 && chart[i - 1].a == C { R } else { C }, NONE)) }
+    }
+    arrange(mut chart, bars, t)
+    chart
+}

@@ -1,0 +1,213 @@
+/// Pads and moves: the vocabulary every chart is written in.
+namespace ring
+
+// Pads count clockwise from the right, 60 degrees each, so "opposite" is +3. The middle is 6.
+pub const R: u8 = 0
+pub const BR: u8 = 1
+pub const BL: u8 = 2
+pub const L: u8 = 3
+pub const TL: u8 = 4
+pub const TR: u8 = 5
+pub const C: u8 = 6
+pub const NONE: u8 = 7
+
+pub const PAD: [str; 8] = ["R", "BR", "BL", "L", "TL", "TR", "C", ""]
+pub const PAD_NAME: [str; 8] = ["Right", "Lower right", "Lower left", "Left", "Upper left", "Upper right", "Center", ""]
+/// Clockwise from the upper right: the order the editor lists and picks rim pads in.
+pub const RIM: [u8; 6] = [5, 0, 1, 2, 3, 4]
+pub const ALL_PADS: [u8; 7] = [6, 4, 5, 3, 0, 2, 1]
+/// The three wide doubles.
+pub const PAIRS: [(u8, u8); 3] = [(3, 0), (4, 1), (2, 5)]
+
+pub const TAP: u8 = 0
+pub const DOUBLE: u8 = 1
+pub const GRIP: u8 = 2
+pub const SWEEP: u8 = 3
+pub const CIRCLE: u8 = 4
+pub const SWING: u8 = 5
+pub const SNAP: u8 = 6
+pub const REST: u8 = 7
+pub const SLIDE: u8 = 8
+pub const KINDS: u64 = 9
+
+// What a beat asks for: an ordinary tap, a pink throw, a gold catch, or the two ends of a slide.
+pub const PLAIN: u8 = 0
+pub const THROW: u8 = 1
+pub const CATCH: u8 = 2
+pub const SLIDE_ON: u8 = 3
+pub const SLIDE_OFF: u8 = 4
+
+/// One song section: a style of movement, how long it lasts and how loud it is (0 to 2).
+@derive(Copy)
+pub struct Part { style: u8, bars: i64, energy: i64 }
+
+pub struct Song {
+    id: str, name: str, full: str, file: str
+    bpm: f64, shown: f64, half: bool, lead: f64, length: f64, bars: i64, parts: u64
+    plan: [Part; 16]
+}
+
+pub fn Song.beat(s: Song) -> f64 { 60.0 / s.bpm }
+pub fn Song.beats(s: Song) -> i64 { s.bars * 4 }
+/// When half-beat slot `n` sounds, in seconds.
+pub fn Song.time(s: Song, n: i64) -> f64 { s.lead + n.to_f64() * s.beat() / 2.0 }
+
+/// Loudness of a bar. Bars past the end keep the last section's.
+pub fn Song.energy(s: Song, bar: i64) -> i64 {
+    let at: i64 = 0
+    for i in 0..s.parts {
+        at += s.plan[i].bars
+        if bar < at { return s.plan[i].energy }
+    }
+    s.plan[s.parts - 1].energy
+}
+
+/// The two bars before a drop stay free of doubles.
+pub fn Song.pre_drop(s: Song, bar: i64) -> bool {
+    s.energy(bar) != 2 && (s.energy(bar + 1) == 2 || s.energy(bar + 2) == 2)
+}
+
+/// A step in a hand-built sequence. What `n`, `x` and `y` mean depends on `kind`:
+/// double: n strength · grip: n throws · sweep: x diagonal, n repeats · circle: x clockwise, n steps, y middle taps
+/// swing: x wide, y bottom, n repeats · snap: x alternate thumbs, n repeats · rest: n beats
+/// slide: x clockwise, n rim steps, y both thumbs, left one beat long instead of two
+@derive(Copy, Eq)
+pub struct Move { kind: u8, a: u8 = C, b: u8 = C, n: i64 = 1, x: i64 = 0, y: i64 = 0, left: bool = false, slow: bool = false, lock: bool = false }
+
+@derive(Copy, Eq)
+pub struct Beat { a: u8, b: u8 = NONE, kind: u8 = PLAIN, rest: bool = false, slow: bool = false, power: i64 = 0, turn: i64 = 0 }
+
+pub fn Beat.both(b: Beat) -> bool { b.b != NONE }
+pub fn Beat.has(b: Beat, pad: u8) -> bool { b.a == pad || (b.b == pad && pad != NONE) }
+
+pub fn opposite(p: u8) -> u8 ensures { r => p >= 6 || (r < 6 && r != p) } { if p < 6 { (p + 3) % 6 } else { p } }
+pub fn turned(p: u8, by: i64) -> u8 ensures { r => r < 6 } { std.i64.rem_floor(p.to_i64() + by, 6).to_u8() }
+/// Left and right swapped.
+pub fn flipped(p: u8) -> u8 { if p < 6 { (9 - p) % 6 } else { p } }
+
+pub fn Move.fresh(kind: u8) -> Move {
+    match kind {
+        1 => Move { kind, a: L, b: R, n: 100 }
+        2 => Move { kind, a: R, b: L, n: 3 }
+        3 => Move { kind }
+        4 => Move { kind, a: TR, x: 1, n: 4 }
+        5 => Move { kind, x: 1, n: 2 }
+        6 => Move { kind, a: TL, x: 1, n: 2 }
+        8 => Move { kind, a: TR, x: 1, n: 2 }
+        _ => Move { kind }
+    }
+}
+
+pub fn tap(a: u8) -> Move { Move { kind: TAP, a } }
+
+pub fn Move.beats(m: Move) -> i64 {
+    match m.kind {
+        2 => m.n + 1
+        3 => m.n * 4
+        4 => if m.y != 0 { m.n * 2 } else { m.n }
+        5 | 6 => m.n * 2
+        7 => m.n
+        8 => if m.left { 2 } else { 3 }
+        _ => 1
+    }
+}
+
+/// Beat `i` of a move.
+pub fn Move.beat(m: Move, i: i64) -> Beat {
+    match m.kind {
+        0 => Beat { a: m.a, slow: m.slow }
+        1 => Beat { a: m.a, b: m.b, power: m.n }
+        2 => Beat { a: if i % 2 == 0 { m.a } else { m.b }, kind: if i < m.n { THROW } else { CATCH } }
+        3 => {
+            let (a, b) = match i % 4 {
+                0 => (C, NONE)
+                1 => if m.x != 0 { (TL, BR) } else { (L, R) }
+                2 => if m.x != 0 { (R, NONE) } else { (BR, NONE) }
+                _ => if m.x != 0 { (TR, NONE) } else { (R, NONE) }
+            }
+            if m.left { Beat { a: flipped(a), b: flipped(b) } } else { Beat { a, b } }
+        }
+        4 => {
+            let step = if m.y != 0 { i / 2 } else { i }
+            if m.y != 0 && i % 2 == 1 { return Beat { a: C } }
+            Beat { a: turned(m.a, if m.x != 0 { step } else { 0 - step }) }
+        }
+        5 => {
+            let first = i % 2 == 0
+            Beat { a: if m.x != 0 { if first { L } else { R } } else if m.y != 0 { if first { BL } else { BR } } else { if first { TL } else { TR } } }
+        }
+        6 => Beat { a: if i % 2 == 1 { C } else if m.x != 0 && (i / 2) % 2 == 1 { flipped(m.a) } else { m.a } }
+        8 => {
+            let last = m.beats() - 1
+            if i != 0 && i != last { return Beat { a: C, rest: true } }
+            let at = if i == 0 { m.a } else { turned(m.a, if m.x != 0 { m.n } else { 0 - m.n }) }
+            Beat { a: at, b: if m.y != 0 { flipped(at) } else { NONE }, kind: if i == 0 { SLIDE_ON } else { SLIDE_OFF }, turn: if i != 0 { 0 } else if m.x != 0 { last } else { 0 - last } }
+        }
+        _ => Beat { a: C, rest: true }
+    }
+}
+
+pub fn Move.last(m: Move) -> Beat { m.beat(m.beats() - 1) }
+
+pub fn Move.mirrored(m: Move) -> Move {
+    let n = m
+    if m.kind != SWEEP && m.kind != SWING && m.kind != REST { n.a = flipped(m.a) }
+    if m.kind == DOUBLE || m.kind == GRIP { n.b = flipped(m.b) }
+    if m.kind == SWEEP { n.left = !m.left }
+    if m.kind == CIRCLE || m.kind == SLIDE { n.x = 1 - m.x }
+    n
+}
+
+pub fn Move.reversed(m: Move) -> Move {
+    let n = m
+    match m.kind {
+        0 | 6 => n.a = opposite(m.a)
+        1 | 2 => {
+            n.a = m.b
+            n.b = m.a
+        }
+        3 => n.x = 1 - m.x
+        4 => {
+            n.a = turned(m.a, if m.x != 0 { m.n - 1 } else { 1 - m.n })
+            n.x = 1 - m.x
+        }
+        5 => n.y = 1 - m.y
+        8 => {
+            n.a = turned(m.a, if m.x != 0 { m.n } else { 0 - m.n })
+            n.x = 1 - m.x
+        }
+        _ => {}
+    }
+    n
+}
+
+pub fn beats_in(seq: [Move]) -> i64 {
+    let n: i64 = 0
+    for m in seq { n += m.beats() }
+    n
+}
+
+/// Would `m` start a double on the rim pad the thumb just tapped?
+pub fn clashes(last: Option<Beat>, m: Move) -> bool {
+    let .Some(p) = last else { return false }
+    let f = m.beat(0)
+    !p.rest && f.both() && !p.both() && p.a != C && f.has(p.a)
+}
+
+test "opposites and mirrors" {
+    assert opposite(TL) == BR && opposite(R) == L && opposite(C) == C
+    assert flipped(TL) == TR && flipped(L) == R && flipped(BR) == BL && flipped(C) == C && flipped(NONE) == NONE
+}
+
+test "a grip is throws and one catch" {
+    let g = Move.fresh(GRIP)
+    assert g.beats() == 4
+    assert g.beat(0) == Beat { a: R, kind: THROW }
+    assert g.beat(3) == Beat { a: L, kind: CATCH }
+}
+
+test "reversing a circle walks the same pads back" {
+    let m = Move { kind: CIRCLE, a: TR, x: 1, n: 4 }
+    let r = m.reversed()
+    for i in 0..4i64 { assert m.beat(i).a == r.beat(3 - i).a }
+}

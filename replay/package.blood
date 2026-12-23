@@ -1,0 +1,11 @@
+/// Plays recorded sessions into the game again and says whether anything came out differently.
+Package {
+    name: "replay"
+    src: "."
+    entry: "replay.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "tape", source: .Path { path: "../tape" } }
+        Dep { name: "ring", source: .Path { path: "../game" } }
+    ]
+}
