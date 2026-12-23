@@ -194,7 +194,7 @@ fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
         a.log.sync = "Plays stay on this device · use Export"
     }
     a.show(false)
-    if pages.SERVER { a.tell(["get", "choreo-library.json", "seed"]) }
+    a.sync_library()
     a.sync_log()
 }
 
@@ -325,7 +325,9 @@ fn App.loaded(mut a: App) {
     a.stage.size = 1.4
     a.stage.vs = 0.0
     a.stage.seen = a.now
-    a.stage.sp = Space { on: a.page == pages.Page.Rings, echo: a.quick.echoes, ..a.rings }
+    // Songs look like the ring picked on the Rings page. Drills and the editor keep the plain one.
+    let songs = a.page != pages.Page.Drills && a.page != pages.Page.Editor
+    a.stage.sp = Space { on: a.page == pages.Page.Rings || (songs && a.quick.echoes), echo: a.quick.echoes, ..a.rings }
     a.stage.plan_beats(song, a.plan.start)
     let r = Run.begin(song, t, move chart, a.plan.level, a.now, a.plan.excerpt, a.plan.from)
     a.silent = 0.0

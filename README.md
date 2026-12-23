@@ -6,7 +6,7 @@ Early WIP — the core engine is in place; mechanics, performance, and visuals a
 
 **Play:** https://nullinstinct.github.io/ring-blood/ · **[Watch demo video](https://nullinstinct.github.io/ring-blood/demo.mp4)**
 
-<a href="https://nullinstinct.github.io/ring-blood/demo.mp4"><img src="docs/preview.png" alt="Ring in Blood demo" width="280"></a>
+<a href="https://nullinstinct.github.io/ring-blood/"><img src="docs/preview.png" alt="Ring in Blood: a double that is tapped twice" width="280"></a>
 
 Read `game/main.blood`, `game/draw.blood`, `game/swarm.blood`, and `game/web/blood.js` if you want to see how it fits together.
 
