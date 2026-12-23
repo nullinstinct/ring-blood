@@ -189,8 +189,12 @@ fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
     let look = whole(c.str_or("look", "")?, FIRST_LOOK.to_i64())
     if look >= 0 && look < LOOKS.to_i64() { a.stage.look = look.to_u64() }
     if a.shared.is_some() { a.page = pages.Page.Lab }
+    if !pages.SERVER {
+        a.ed.sync = "Saved on this device"
+        a.log.sync = "Plays stay on this device · use Export"
+    }
     a.show(false)
-    a.tell(["get", "choreo-library.json", "seed"])
+    if pages.SERVER { a.tell(["get", "choreo-library.json", "seed"]) }
     a.sync_log()
 }
 

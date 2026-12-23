@@ -89,6 +89,13 @@ test "no page has a dead link, and every page can be reached from the front" {
     }
 }
 
+test "a site without a server is never sent anything" {
+    let a = open_page(pages.Page.Quick, false)
+    a.out = std.bytes.Bytes.new()
+    a.sync_library()
+    assert text_of(a.out).contains("post") == pages.SERVER
+}
+
 test "every page has a way back to the front" {
     for page in pages.ALL {
         for small in [false, true] {

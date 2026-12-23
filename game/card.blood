@@ -281,6 +281,7 @@ pub fn App.waiting_html(a: App) -> str {
     let n: u64 = 0
     for e in a.log.entries { if e.sent != e.rev && !e.slim { n += 1 } }
     if n == 0 || a.log.sync.is_empty() || a.log.sync.starts_with("All plays") { return "" }
+    if !pages.SERVER { return "Your plays stay on this device." }
     let what = if a.log.sync.starts_with("Pair") { "Pair this browser from the playtime dashboard on your Mac, then reopen this page." } else if a.log.sync.starts_with("Sign") { "Sign in again to send them." } else { "They send once the server is reachable." }
     "<b>${n} play${if n == 1 { " is" } else { "s are" }} only on this device.</b> ${what}"
 }

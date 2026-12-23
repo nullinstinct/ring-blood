@@ -1,5 +1,8 @@
 namespace pages
 
+/// No server here: plays and patterns stay on the device, and nothing is sent.
+pub const SERVER: bool = false
+
 /// A circle on the front page: its name, the word under it, a longer line for the plain list, and where it goes.
 pub struct Stop { name: str, short: str, about: str, to: str }
 

@@ -1167,6 +1167,7 @@ pub fn App.edit_field(mut a: App, e: Event2) {
 // ---------- Library sync ----------
 
 pub fn App.sync_library(mut a: App) {
+    if !pages.SERVER { return }
     if a.ed.waiting {
         a.ed.again = true
         return
