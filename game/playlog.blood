@@ -432,6 +432,7 @@ fn App.rated(mut a: App, i: u64) {
 
 /// Send what the server has not seen, 20 plays at a time.
 pub fn App.sync_log(mut a: App) {
+    if !pages.SERVER { return }
     if a.log.waiting {
         a.log.again = true
         return
@@ -478,5 +479,5 @@ pub fn Log.status(l: Log) -> str {
         if e.sent != e.rev && !e.slim { wait += 1 }
     }
     let n = l.entries.len()
-    "${n} play${if n == 1 { "" } else { "s" }} logged · ${rated} rated${if wait > 0 { " · ${wait} waiting" } else { "" }}${if l.sync.is_empty() { "" } else { " · ${l.sync}" }}"
+    "${n} play${if n == 1 { "" } else { "s" }} logged · ${rated} rated${if wait > 0 && pages.SERVER { " · ${wait} waiting" } else { "" }}${if l.sync.is_empty() { "" } else { " · ${l.sync}" }}"
 }

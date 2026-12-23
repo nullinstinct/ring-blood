@@ -2,6 +2,7 @@
 Package {
     name: "menu"
     deps: [
+        Dep { name: "pages", source: .Path { path: "../../pages" } }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.web", source: .Blood, allow_ffi: true }
     ]

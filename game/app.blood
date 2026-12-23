@@ -3,13 +3,6 @@
 /// and hears back through events.
 namespace ring
 
-pub const MENU: u8 = 0
-pub const LAB: u8 = 1
-pub const EDITOR: u8 = 2
-pub const DRILLS: u8 = 3
-pub const QUICK: u8 = 4
-pub const RINGS: u8 = 5
-
 /// What a song is being loaded for.
 pub const IDLE: u8 = 0
 pub const TO_PLAY: u8 = 1
@@ -29,7 +22,7 @@ pub struct Last { name: str, pattern: str, reason: u8, score: i64, best: i64, mi
 pub struct Hud { score: i64 = -1, chain: i64 = -1, streak: i64 = -1, best: i64 = -1, accuracy: i64 = -1, cue: str = "", word: Word = Word {}, left: i64 = -1 }
 
 pub struct App {
-    page: u8 = MENU, song: u64 = 0, home: str = "menu.html", device: str = "desktop", secure: bool = false
+    page: pages.Page = pages.Page.Songs, song: u64 = 0, home: str = pages.FRONT, device: str = "desktop", secure: bool = false
     mixes: [[i64; 26]; 2], active: u64 = 0, bar: i64 = 3, from_bar: bool = false, open: u32 = 32, focus: i64 = -1
     shared: Option<(u64, [i64; 26])> = .None
     message: str = "", last: Option<Last> = .None
@@ -139,7 +132,7 @@ fn App.handle(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
             a.sync_library()
             a.sync_log()
         }
-        "timer" => if e.id == "again" && a.card.id.is_empty() && a.run.is_none() && a.busy == IDLE && a.page == EDITOR { a.play_sequence() } else if e.id == "log" { a.sync_log() } else if e.id == "retry" { a.retry() }
+        "timer" => if e.id == "again" && a.card.id.is_empty() && a.run.is_none() && a.busy == IDLE && a.page == pages.Page.Editor { a.play_sequence() } else if e.id == "log" { a.sync_log() } else if e.id == "retry" { a.retry() }
         "reply" => if e.id == "build" { a.build_reply(c)? } else { a.reply(e.id, c)? }
         "answer" => a.answer(e)
         "stop" => a.finish(STOPPED)
@@ -148,7 +141,7 @@ fn App.handle(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
             a.finish(RESTART)
             a.play_encore()
         }
-        "board" => if a.page != EDITOR || a.run.is_some() { a.open_board() }
+        "board" => if a.page != pages.Page.Editor || a.run.is_some() { a.open_board() }
         "listening" => if a.run.is_none() && a.busy == IDLE {
             a.busy = TO_LEARN
             a.tell(["view", "<h1>Listening to ${esc(clip(e.value, 60))}…</h1><p id='labMessage'>Finding the beat. This can take half a minute.</p>", ""])
@@ -177,18 +170,12 @@ fn App.handle(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
 
 /// Read what earlier visits saved, then show the first screen.
 fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
-    a.home = c.str_or("home", a.home)?
+    if c.bool_or("nested", false)? { a.home = "../${pages.FRONT}" }
     a.device = c.str_or("device", a.device)?
     a.secure = c.bool_or("secure", false)?
     a.stage.calm = c.bool_or("calm", false)?
     a.small = c.bool_or("small", false)?
-    a.page = match c.str_or("page", "")? {
-        "lab" => LAB
-        "mechanics" => DRILLS
-        "quick" => QUICK
-        "rings" => RINGS
-        _ => MENU
-    }
+    a.page = pages.from_word(c.str_or("page", "")?)
     try { a.read_own(c.str_or("own", "")?)? } catch { std.json.Bad { .. } => a.damaged("own", c.str_or("own", "")?) }
     // One damaged save must not cost the others.
     try { a.read_lab(c.str_or("lab", "")?)? } catch { std.json.Bad { .. } => a.damaged("lab", c.str_or("lab", "")?) }
@@ -201,14 +188,18 @@ fn App.start(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
     try { a.read_scores(c.str_or("scores", "")?)? } catch { std.json.Bad { .. } => a.damaged("scores", c.str_or("scores", "")?) }
     let look = whole(c.str_or("look", "")?, FIRST_LOOK.to_i64())
     if look >= 0 && look < LOOKS.to_i64() { a.stage.look = look.to_u64() }
-    if a.shared.is_some() { a.page = LAB }
+    if a.shared.is_some() { a.page = pages.Page.Lab }
+    if !pages.SERVER {
+        a.ed.sync = "Saved on this device"
+        a.log.sync = "Plays stay on this device · use Export"
+    }
     a.show(false)
-    a.tell(["get", "choreo-library.json", "seed"])
+    if pages.SERVER { a.tell(["get", "choreo-library.json", "seed"]) }
     a.sync_log()
 }
 
 /// Nothing is playing or loading, so the page may reload itself.
-fn App.quiet(a: App) -> bool { a.run.is_none() && a.busy == IDLE && !a.board && a.card.id.is_empty() && a.page != EDITOR }
+fn App.quiet(a: App) -> bool { a.run.is_none() && a.busy == IDLE && !a.board && a.card.id.is_empty() && a.page != pages.Page.Editor }
 
 /// The site's build number. The first one seen is this page's own; a different one later means a new version is up.
 fn App.build_reply(mut a: App, c: std.json.Cursor) fails { std.json.Bad } {
@@ -256,7 +247,7 @@ fn App.read_lab(mut a: App, text: str) fails { std.json.Bad } {
 fn App.read_menu(mut a: App, text: str) fails { std.json.Bad } {
     if text.is_empty() { return }
     let c = std.json.Cursor.new(text)
-    if a.page == MENU && a.find_song(c.str_or("song", "")?) is .Some(i) { a.song = i }
+    if a.page == pages.Page.Songs && a.find_song(c.str_or("song", "")?) is .Some(i) { a.song = i }
     a.pattern = c.str_or("pattern", "")?
     a.level = std.num.clamp(c.i64_or("level", 1)?, 0, 2).to_u64()
 }
@@ -292,19 +283,19 @@ pub fn write_tune(mut o: std.bytes.Bytes, t: [i64; 26]) {
 
 /// Draw the open screen. `keep` holds the scroll position.
 pub fn App.show(mut a: App, keep: bool) {
-    if a.page == QUICK { a.quick_ready() }
+    if a.page == pages.Page.Quick { a.quick_ready() }
     let html = match a.page {
-        4 => a.quick_html()
-        5 => a.rings_html()
-        2 => a.editor_html()
-        3 => a.drills_html()
-        1 => a.lab_html()
-        _ => a.menu_html()
+        pages.Page.Songs => a.menu_html()
+        pages.Page.Lab => a.lab_html()
+        pages.Page.Editor => a.editor_html()
+        pages.Page.Drills => a.drills_html()
+        pages.Page.Quick => a.quick_html()
+        pages.Page.Rings => a.rings_html()
     }
     html.push(a.rating_html())
     a.tell(["view", html, if keep { "keep" } else { "" }])
-    if a.page == LAB { a.preview() }
-    if a.page == EDITOR { a.dock() }
+    if a.page == pages.Page.Lab { a.preview() }
+    if a.page == pages.Page.Editor { a.dock() }
 }
 
 // ---------- Playing ----------
@@ -334,13 +325,13 @@ fn App.loaded(mut a: App) {
     a.stage.size = 1.4
     a.stage.vs = 0.0
     a.stage.seen = a.now
-    a.stage.sp = Space { on: a.page == RINGS, echo: a.quick.echoes, ..a.rings }
+    a.stage.sp = Space { on: a.page == pages.Page.Rings, echo: a.quick.echoes, ..a.rings }
     a.stage.plan_beats(song, a.plan.start)
     let r = Run.begin(song, t, move chart, a.plan.level, a.now, a.plan.excerpt, a.plan.from)
     a.silent = 0.0
     a.hud = Hud {}
     a.tell(["start", "${r.offset}"])
-    a.tell(["panel", if a.page == RINGS && a.trying.is_none() && a.bot.is_none() { "quick" } else { "" }])
+    a.tell(["panel", if a.page == pages.Page.Rings && a.trying.is_none() && a.bot.is_none() { "quick" } else { "" }])
     a.run = .Some(move r)
 }
 
@@ -418,7 +409,7 @@ pub fn App.finish(mut a: App, reason: u8) {
     a.bot = .None
     a.board = false
     if watched { a.last = .None }
-    let looped = a.page == EDITOR && reason == EXCERPT && a.ed.looping
+    let looped = a.page == pages.Page.Editor && reason == EXCERPT && a.ed.looping
     if watched { a.log.pending = .None }
     if a.log_finish(r, reason) && !looped {
         let id = a.log.shown.clone()

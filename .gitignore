@@ -6,6 +6,7 @@ bin/
 dist/
 *.wasm
 !docs/ring.wasm
+!docs/home/menu.wasm
 .blood/
 .wrangler/
 node_modules/

@@ -1,5 +1,6 @@
 Package {
     name: "home"
     entry: "home.main"
+    deps: [Dep { name: "pages", source: .Path { path: "../pages" } }]
     caps: [.Fs, .Env, .Stdio]
 }

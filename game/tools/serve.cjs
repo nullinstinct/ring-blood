@@ -23,11 +23,11 @@ const from = own
   : [
       ['game/web', /./],
       ['game', /^ring\.wasm$/],
-      ['docs', /^auto\/[\w-]+\.mp3$/],
+      ['docs', /^(index\.html|auto\/[\w-]+\.mp3|home\/.+)$/],
     ]
 http
   .createServer((q, r) => {
-    const name = path.normalize(decodeURIComponent(q.url.split('?')[0])).replace(/^\/+/, '') || 'blood.html'
+    const name = path.normalize(decodeURIComponent(q.url.split('?')[0])).replace(/^\/+/, '') || 'index.html'
     const at = from
       .filter((f) => f[1].test(name))
       .map((f) => path.join(repo, f[0], name))

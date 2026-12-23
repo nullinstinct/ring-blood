@@ -14,7 +14,7 @@ blood pkg fetch
 blood check
 
 # Lint warnings in our own code may only go down. Lower the number in lint-max when they do.
-ours='^((game|tape|replay|attack|home)/|(ring|tape|replay|attack|home|menu)\.)'
+ours='^((pages|game|tape|replay|attack|home)/|(ring|pages|tape|replay|attack|home|menu)\.)'
 warnings=$(blood lint 2>&1 | grep 'lint\[' | grep -cE "$ours" || true)
 allowed=$(cat lint-max)
 echo "lint: $warnings of $allowed"
@@ -29,6 +29,8 @@ blood build attack.main --release -o bin/attack
 for f in blood.js blood.css blood.html; do
   cmp -s "game/web/$f" "docs/$f" || { echo "docs/$f is old. Run: sh pages.sh"; exit 1; }
 done
+diff -rq -x menu.wasm home/site docs/home || { echo "docs/home is old. Run: sh pages.sh"; exit 1; }
+sed 's/build [0-9a-f]\{10\}</build @BUILD@</' docs/index.html | cmp -s - home/page.html || { echo "docs/index.html is old. Run: sh pages.sh"; exit 1; }
 
 # Random players, with new seeds every time, in four parts at once.
 root=$PWD
