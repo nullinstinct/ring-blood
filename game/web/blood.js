@@ -477,7 +477,7 @@ addEventListener('pagehide',()=>send({on:'hidden'}))
     if(recording)offerTape()
     let link='';try{if(location.hash.startsWith('#mix='))link=decodeURIComponent(location.hash.slice(5))}catch{}
     fit()
-    send({on:'init',page:new URLSearchParams(location.search).get('page')||'',home:location.pathname.includes('/play/')?'../index.html':'menu.html',secure:location.protocol==='https:',calm:reduce,link,
+    send({on:'init',page:new URLSearchParams(location.search).get('page')||'',nested:location.pathname.includes('/play/'),secure:location.protocol==='https:',calm:reduce,link,
       device:/iPhone|iPad|Android/.exec(navigator.userAgent)?.[0]||(navigator.maxTouchPoints>1?'iPad':'computer'),
       // The first visit starts from what the Lab already saved. The old saves are only read, never changed.
       small:matchMedia('(max-width:700px)').matches,rings:recall(KEY('rings')),quick:recall(KEY('quick'),'ring-quick-v1'),

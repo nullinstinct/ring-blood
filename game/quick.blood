@@ -227,7 +227,7 @@ pub fn App.quick_event(mut a: App, e: Event2) {
             return
         }
         "full" => {
-            a.page = LAB
+            a.page = pages.Page.Lab
             a.show(false)
             return
         }

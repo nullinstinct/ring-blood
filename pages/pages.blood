@@ -1,0 +1,39 @@
+namespace pages
+
+pub const FRONT: str = "index.html"
+pub const GAME: str = "blood.html"
+
+/// The game's own pages.
+@derive(Eq, Hash, Copy)
+pub enum Page { Songs, Lab, Editor, Drills, Quick, Rings }
+
+pub const ALL: [Page; 6] = [Page.Songs, Page.Lab, Page.Editor, Page.Drills, Page.Quick, Page.Rings]
+
+/// The word after `?page=`. The editor has none: it only opens from the Lab.
+pub fn Page.word(p: Page) -> str {
+    match p {
+        Page.Songs | Page.Editor => ""
+        Page.Lab => "lab"
+        Page.Drills => "mechanics"
+        Page.Quick => "quick"
+        Page.Rings => "rings"
+    }
+}
+
+/// An address with a word nobody knows opens the songs.
+pub fn from_word(word: str) -> Page {
+    for p in ALL { if p.word() == word { return p } }
+    Page.Songs
+}
+
+pub fn Page.address(p: Page) -> str { if p.word().is_empty() { GAME.clone() } else { "${GAME}?page=${p.word()}" } }
+
+/// The page an address opens, or nothing when no page has it.
+pub fn at(address: str) -> Option<Page> {
+    for p in ALL { if p.address() == address { return .Some(p) } }
+    .None
+}
+
+test "every page's address opens that page, except the editor's" {
+    for p in ALL { assert p == Page.Editor || at(p.address()) == .Some(p) && from_word(p.word()) == p }
+}

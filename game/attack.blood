@@ -2,9 +2,10 @@
 /// answers questions badly, and opens the game again on whatever was saved. The same seed always does the same things.
 namespace ring
 
+@derive(Eq, Hash)
 struct Button { from: str, act: str, i: str, j: str }
 /// The browser as the attacker plays it: what is on screen, what is saved, and what it still owes the game.
-struct Pretend { buttons: Vec<Button> = [], fields: Vec<str> = [], saved: Vec<(str, str)> = [], owed: Vec<str> = [] }
+struct Pretend { buttons: Vec<Button> = [], links: Vec<str> = [], fields: Vec<str> = [], saved: Vec<(str, str)> = [], owed: Vec<str> = [] }
 
 const FROM: [(str, str); 6] = [("data-act='", "lab"), ("data-ch='", "ch"), ("data-v='", "v"), ("data-pl='", "pl"), ("data-rt='", "rt"), ("data-qk='", "qk")]
 const ODD: [str; 12] = ["", "0", "1", "-1", "2", "50", "100", "999999", "-999999", "1.5", "abc", "\u{1F3B5}<b>'\"\\"]
@@ -20,10 +21,12 @@ fn attribute(tag: str, key: str) -> str {
     tag[from..end].clone()
 }
 
-/// Remember every button and field in some HTML.
+/// Remember every button, link and field in some HTML.
 fn Pretend.look(mut p: Pretend, html: str) {
     for tag in html.split("<") {
         if tag.contains(" disabled") { continue }
+        let link = attribute(tag, " href='")
+        if !link.is_empty() && link != "#" { p.links.push(move link) }
         for (key, from) in FROM {
             let act = attribute(tag, key)
             if !act.is_empty() { p.buttons.push(Button { from: from.clone(), act: move act, i: attribute(tag, " data-i='"), j: attribute(tag, " data-j='") }) }
@@ -55,9 +58,10 @@ fn Pretend.obey(mut p: Pretend, text: [u8]) fails { std.json.Bad } {
         let name = words[0].clone()
         if name == "view" {
             p.buttons.clear()
+            p.links.clear()
             p.fields.clear()
         }
-        for w in words { if w.contains("data-") { p.look(w) } }
+        for w in words { if w.contains("data-") || w.contains("href=") { p.look(w) } }
         if name == "store" { p.saved.push((words[1].clone(), words[2].clone())) }
         if name == "load" || name == "listen" { p.owed.push("$name") }
         if name == "after" { p.owed.push("after ${words[2]}") }
@@ -69,6 +73,9 @@ fn Pretend.obey(mut p: Pretend, text: [u8]) fails { std.json.Bad } {
 
 /// What went wrong, and the recording that shows it.
 pub struct Attack { wrong: str, tape: tape.Tape, runs: u64, presses: u64, hits: i64 }
+
+/// Does this link go somewhere? The front page, one of the game's pages, or a song's own page.
+fn goes_somewhere(link: str) -> bool { link == pages.FRONT || pages.at(link).is_some() || std.slice.any(CREDITS, { c => c.0 == link }) }
 
 fn finite(list: [f32]) -> bool {
     for i in 0..list.len() { if !(std.f64.abs(list[i].to_f64()) < 1000000.0) { return false } }
@@ -227,6 +234,7 @@ pub fn attack(seed: u32, steps: u64) -> Attack {
         w.queue.clear()
         let n = w.game.door_commands(mut out).to_u64()
         if n > 0 { try { w.page.obey(out[0..n])? } catch { std.json.Bad { .. } => { w.found.wrong = "the game sent a command that cannot be read" } } }
+        for link in w.page.links { if !goes_somewhere(link) { w.found.wrong = "a dead link: $link" } }
         if !w.found.wrong.is_empty() {
             w.found.wrong = "step $step: ${w.found.wrong}"
             break

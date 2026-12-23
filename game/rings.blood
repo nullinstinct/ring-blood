@@ -406,7 +406,7 @@ test "every ring and mark stays finite, and the bands stay on the glass" {
     for kind in 0..6u8 {
         let a = App.new(3)
         a.rings = Space { ring: kind, marks: kind % 3, breath: 0, map: (kind % 2).to_u64() }
-        a.page = RINGS
+        a.page = pages.Page.Rings
         a.play_ring()
         a.stage.fit(440.0, 742.0, 120.0, 680.0)
         a.loaded()

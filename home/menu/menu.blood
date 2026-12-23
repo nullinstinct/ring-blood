@@ -1,9 +1,6 @@
 /// The homepage is the ring itself: Play in the middle, the other pages as circles on the rim.
 namespace menu
 
-const PAGES: [(str, str); 5] = [
-    ("Rings", "echoes"), ("Simple Lab", "shuffle"), ("Instrument v25", "original"), ("Mechanics Lab", "original"), ("Mechanics", "practice"),
-]
 const RIM: f32 = 148.0
 const PAD: f32 = 116.0
 const BAND: f32 = 30.0
@@ -42,8 +39,8 @@ fn words(mut v: ui.View<Msg>, key: str, text: str, x: f32, y: f32, w: f32, size:
 }
 
 /// How far page `i` sits from the middle, as (x, y) on a circle of radius 1. The first is at the top.
-fn seat(i: u64) -> (f32, f32) {
-    let a = i.to_f64() * std.f64.TAU / PAGES.len().to_f64() - std.f64.PI / 2.0
+fn seat(i: u64, count: u64) -> (f32, f32) {
+    let a = i.to_f64() * std.f64.TAU / count.to_f64() - std.f64.PI / 2.0
     (std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32())
 }
 
@@ -71,9 +68,10 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
             corners: .Circle, bg: ink(0xE3203A), hover_bg: ink(0xF23A52), pressed_bg: ink(0xFF6677), border: ink(0xFF8A96), border_w: 2.0 * k, color: ink(0xFFFFFF)
             font: ui.Font { size_pt: 32.0 * k, face: ui.FACE_BOLD, align: .Center, explicit_face: true }
         })
-        for i in 0u64..PAGES.len() {
-            let (x, y) = seat(i)
-            let (name, about) = PAGES[i]
+        let rim_stops = pages.rim()
+        for i in 0u64..rim_stops.len() {
+            let (x, y) = seat(i, rim_stops.len())
+            let (name, about) = (rim_stops[i].name.clone(), rim_stops[i].short.clone())
             let (px, py) = (cx + x * rim, cy + y * rim)
             button(mut v, name, px, py, PAD * k, ui.Style {
                 corners: .Circle, bg: ink(0x2A0910), hover_bg: ink(0x43101B), pressed_bg: ink(0x7A1626), border: ink(0xFF4D5E), border_w: 2.5 * k, color: ink(0xFFFFFF)
@@ -87,8 +85,9 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
 fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { cmds }
 
 test "neighbouring circles never touch, and all fit a narrow phone" {
-    for i in 0u64..PAGES.len() {
-        let (a, b) = (seat(i), seat((i + 1) % PAGES.len()))
+    let count = pages.rim().len()
+    for i in 0u64..count {
+        let (a, b) = (seat(i, count), seat((i + 1) % count, count))
         assert std.f64.hypot((a.0 - b.0).to_f64(), (a.1 - b.1).to_f64()) * RIM.to_f64() > PAD.to_f64() + 20.0
     }
     assert (RIM + PAD / 2.0) * 2.0 * scale(ui.Size { w: 320.0, h: 500.0 }) < 320.0

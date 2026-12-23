@@ -18,7 +18,7 @@ pub fn App.pick_song(a: App, i: i64) -> u64 { std.num.clamp(i, 0, a.songs().to_i
 /// The page finished listening. Without a result, say so and keep whatever was there before.
 pub fn App.learned(mut a: App, move got: Option<Learned>) {
     a.busy = IDLE
-    a.page = MENU
+    a.page = pages.Page.Songs
     if got is .Some(q) {
         a.message = "Added ${esc(q.song.name)} at ${bpm_text(q.song)} BPM.${if q.sure { "" } else { " Its beat was hard to follow, so circles may drift." }}"
         a.own = .Some(move q)

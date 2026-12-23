@@ -385,12 +385,12 @@ fn App.card_sheet(a: App, c: Card) -> str {
     h
 }
 
-fn App.fresh_map(a: App) -> bool { a.page == QUICK || (a.page == EDITOR && (a.ed.made.action == "shuffle" || a.ed.made.action == "whole")) }
+fn App.fresh_map(a: App) -> bool { a.page == pages.Page.Quick || (a.page == pages.Page.Editor && (a.ed.made.action == "shuffle" || a.ed.made.action == "whole")) }
 
 fn App.card_dock(a: App, c: Card) -> str {
     let .Some(i) = a.log.find(c.id) else { return "" }
     let ok = a.log.entries[i].verdict > 0
-    let next = if a.fresh_map() { rt_do("next", 0, "🎲 New map", ok) } else if a.page == DRILLS { rt_do("next", 0, "Next move", ok) } else if a.page == RINGS { rt_do("next", 0, "Next ring", ok) } else { "" }
+    let next = if a.fresh_map() { rt_do("next", 0, "🎲 New map", ok) } else if a.page == pages.Page.Drills { rt_do("next", 0, "Next move", ok) } else if a.page == pages.Page.Rings { rt_do("next", 0, "Next ring", ok) } else { "" }
     "${rt_do("again", 0, "↻ Again", ok)}${next}<button data-rt='done' data-i='0' class='primary'${if ok { "" } else { " disabled" }}>${if ok { "Done" } else { "Rate it first" }}</button>"
 }
 
@@ -522,7 +522,7 @@ pub fn App.card_event(mut a: App, e: Event2) {
         }
         "next" => {
             a.close_card()
-            if a.page == DRILLS { a.play_drill(((a.drill ?? 0u64) + 1) % 12) } else if a.page == RINGS { a.next_ring() } else if a.page == QUICK { if a.quick_shuffle() { a.quick_play() } else { a.show(false) } } else {
+            if a.page == pages.Page.Drills { a.play_drill(((a.drill ?? 0u64) + 1) % 12) } else if a.page == pages.Page.Rings { a.next_ring() } else if a.page == pages.Page.Quick { if a.quick_shuffle() { a.quick_play() } else { a.show(false) } } else {
                 a.roll_now(if a.ed.made.action == "whole" { WHOLE } else { SHUFFLE })
                 a.play_sequence()
             }
@@ -639,7 +639,7 @@ fn Past.score_try(p: Past, r: Run, s: Pick, at: i64) -> Option<Tried> {
 
 test "a run cuts into parts that cover it, and a clean run has no misses" {
     let a = App.new(3)
-    a.page = QUICK
+    a.page = pages.Page.Quick
     a.epoch = 5
     assert a.quick_shuffle()
     let (src, plan) = a.quick_plan()

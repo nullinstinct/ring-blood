@@ -40,7 +40,7 @@ fn seeds() -> Vec<Pattern> {
     let grip = Move.fresh(GRIP)
     let round = Move { n: 6, ..Move.fresh(CIRCLE) }
     [
-        Pattern { name: "Dave's Slam", items: [dbl, grip, cross] }
+        Pattern { name: "Slam", items: [dbl, grip, cross] }
         Pattern { name: "Thumb Dance", items: [Move.fresh(SWEEP), Move.fresh(SWING), cross] }
         Pattern { name: "Rebound", items: [grip, tap(C), grip.reversed()] }
         Pattern { name: "Build Tension", items: [tap(C), Move.fresh(REST), Move.fresh(REST), dbl], note: "Hold is not built yet: two rests stand in." }
@@ -561,7 +561,7 @@ pub fn Editor.remember(mut d: Editor) {
 fn App.changed(mut a: App) {
     a.stop_watch()
     a.ed.remember()
-    if a.page == QUICK { a.quick.note = a.ed.msg.clone() }
+    if a.page == pages.Page.Quick { a.quick.note = a.ed.msg.clone() }
     a.save_editor()
     a.show(true)
 }
@@ -819,7 +819,7 @@ pub fn App.edit(mut a: App, e: Event2) {
         return
     }
     if e.kind == "key" {
-        if a.page != EDITOR { return }
+        if a.page != pages.Page.Editor { return }
         if e.id == "Space" { if mode != 9 { a.stop_watch() } else { a.watch_start(WATCH) } }
         let keys: [str; 7] = ["KeyD", "KeyC", "KeyZ", "KeyA", "KeyQ", "KeyE", "KeyS"]
         for i in 0..7u64 { if keys[i] == e.id && mode == RECORD { a.record_tap(i.to_u8(), e.at) } }
@@ -836,7 +836,7 @@ pub fn App.edit(mut a: App, e: Event2) {
     match e.act {
         "back" => {
             a.stop_watch()
-            a.page = LAB
+            a.page = pages.Page.Lab
             a.last = .None
             a.show(false)
             return
@@ -1207,8 +1207,8 @@ pub fn App.reply(mut a: App, tag: str, c: std.json.Cursor) fails { std.json.Bad 
     }
     if a.run.is_some() || a.busy != IDLE { return }
     if !a.card.id.is_empty() { return }
-    if a.page == MENU || (a.page == QUICK && a.quick.library) { a.show(true) }
-    if a.page == EDITOR && a.ed.tab == TAB_LIBRARY {
+    if a.page == pages.Page.Songs || (a.page == pages.Page.Quick && a.quick.library) { a.show(true) }
+    if a.page == pages.Page.Editor && a.ed.tab == TAB_LIBRARY {
         a.tell(["text", "chSync", a.ed.sync.clone()])
         a.tell(["html", "chPats", a.ed.patterns_html()])
     }

@@ -211,7 +211,7 @@ pub fn App.lab(mut a: App, e: Event2) {
         }
         if e.id == "labSong" {
             a.song = a.pick_song(whole(e.value, 0))
-            if a.page == DRILLS {
+            if a.page == pages.Page.Drills {
                 a.last = .None
                 a.save_lab()
                 a.show(true)
@@ -238,18 +238,18 @@ pub fn App.lab(mut a: App, e: Event2) {
     a.message = ""
     match e.act {
         "menu" => {
-            a.page = MENU
+            a.page = pages.Page.Songs
             a.last = .None
             a.show(false)
         }
         "open" => {
             // A phone gets the simple Lab first.
-            a.page = if a.small { QUICK } else { LAB }
+            a.page = if a.small { pages.Page.Quick } else { pages.Page.Lab }
             a.last = .None
             a.show(false)
         }
         "choreo" => {
-            a.page = EDITOR
+            a.page = pages.Page.Editor
             a.last = .None
             a.show(false)
             a.sync_library()
@@ -257,20 +257,20 @@ pub fn App.lab(mut a: App, e: Event2) {
         }
         "board" => a.open_board()
         "rings" => {
-            a.page = RINGS
+            a.page = pages.Page.Rings
             a.last = .None
             a.show(false)
             a.sync_log()
         }
         "simple" => {
-            a.page = QUICK
+            a.page = pages.Page.Quick
             a.last = .None
             a.show(false)
             a.sync_library()
             a.sync_log()
         }
         "practice" => {
-            a.page = DRILLS
+            a.page = pages.Page.Drills
             a.last = .None
             a.show(false)
         }

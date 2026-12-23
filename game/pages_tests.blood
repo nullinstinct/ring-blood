@@ -1,0 +1,98 @@
+/// The model checker walks the real game from page to page: it opens each page, presses every button and follows every
+/// link on it, and sees where that leads. `Proved` means it ran out of places to look, not out of time.
+/// A place is a page as a first visit shows it. What a page turns into after more presses is the random player's job.
+namespace ring
+
+@derive(Eq, Hash)
+enum Place { Front, In { page: pages.Page, small: bool }, Nowhere { link: str } }
+
+@derive(Eq, Hash)
+enum Go { Press { button: Button }, Follow { link: str } }
+
+/// With `avoid_front` the claim is that nobody ever gets back to the front, so what breaks the claim is a way home.
+struct Walk { from: Place, avoid_front: bool = false }
+
+fn open_page(page: pages.Page, small: bool) -> App {
+    let a = App.new(7)
+    a.event(std.bytes.of_str("{\"on\":\"init\",\"small\":$small}"))
+    a.out = std.bytes.Bytes.new()
+    a.page = page
+    a.show(false)
+    a
+}
+
+/// What is on the page, read from the same commands the browser gets.
+fn seen(page: pages.Page, small: bool) -> Pretend {
+    let a = open_page(page, small)
+    let out: Vec<u8> = []
+    for _ in 0..200000u64 { out.push(0) }
+    let n = a.door_commands(mut out).to_u64()
+    let p = Pretend {}
+    try { p.obey(out[0..n])? } catch { std.json.Bad { .. } => p.links.push("a page that cannot be read") }
+    p
+}
+
+fn press(page: pages.Page, small: bool, move b: Button) -> Place {
+    let a = open_page(page, small)
+    let said = object([("on", "click"), ("from", b.from), ("act", b.act), ("i", b.i), ("j", b.j)], 1000.0)
+    a.event(said)
+    Place.In { page: a.page, small: a.small }
+}
+
+fn follow(link: str) -> Place {
+    if link == pages.FRONT { return Place.Front }
+    if pages.at(link) is .Some(page) { return Place.In { page, small: false } }
+    Place.Nowhere { link: link.clone() }
+}
+
+impl verify.Model<Place, Go> for Walk {
+    fn init(m: Walk, mut out: Vec<Place>) { out.push(m.from.clone()) }
+
+    fn actions(m: Walk, s: Place, mut out: Vec<Go>) {
+        match s {
+            Place.Front => {
+                out.push(Go.Follow { link: pages.play().to })
+                for stop in pages.rim() { out.push(Go.Follow { link: stop.to.clone() }) }
+            }
+            Place.In { page, small } => {
+                let p = seen(page, small)
+                for b in p.buttons { out.push(Go.Press { button: b.clone() }) }
+                for link in p.links { if !link.starts_with("https://") { out.push(Go.Follow { link: link.clone() }) } }
+            }
+            Place.Nowhere { .. } => {}
+        }
+    }
+
+    fn step(m: Walk, s: Place, w: Go) -> Option<Place> {
+        match w {
+            Go.Follow { link } => .Some(follow(link))
+            Go.Press { button: b } => {
+                let .In { page, small } = s else { return .None }
+                .Some(press(page, small, b.clone()))
+            }
+        }
+    }
+
+    fn check(m: Walk, s: Place, mut broken: Vec<verify.FailureId>) {
+        if s is .Nowhere { .. } { broken.push(verify.FailureId.invariant("dead link", .Custom("dead link"))) }
+        if m.avoid_front && s == Place.Front { broken.push(verify.FailureId.invariant("home", .Custom("home"))) }
+    }
+}
+
+test "no page has a dead link, and every page can be reached from the front" {
+    let walk = verify.spec<Walk, Place, Go>(Walk { from: Place.Front }).try_explore(.{ name: "pages" })
+    walk.verdict.assert_proved()
+    for page in pages.ALL {
+        let found = false
+        for i in 0..walk.space.states_len() { if walk.space.get_cloned(i) is .Some(.In { page: p, .. }) && p == page { found = true } }
+        assert found
+    }
+}
+
+test "every page has a way back to the front" {
+    for page in pages.ALL {
+        for small in [false, true] {
+            verify.spec<Walk, Place, Go>(Walk { from: Place.In { page, small }, avoid_front: true }).try_explore(.{ name: "home" }).verdict.assert_violated()
+        }
+    }
+}

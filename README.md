@@ -38,13 +38,14 @@ Also written in Blood, and possibly more useful to you than the game. Measured o
 | **Random players** (`attack/`) | Seeded players press any button, tap badly and reload damaged saves. They found two real crashes. The same seed always does the same thing | `bin/attack 40 1` |
 | **Random rules** (`game/verify_tests.blood`) | Blood's own `verify` package: any moves, laid anywhere, must make a playable map | `blood test -k 'any moves'` |
 | **Exhaustive rule** (`game/rules_tests.blood`) | Tries every possible four-beat row against a second, slow and obvious version of the comfort rule | `blood test -k 'every row'` |
-| **Homepage** (`home/`) | A menu laid out and drawn by Blood's `ui` and `ui.web` packages. It comes from a bigger site, so two of its links lead nowhere here | `sh home/build.sh` |
+| **Proof of the pages** (`game/pages_tests.blood`) | `verify`'s model checker opens every page of the real game, presses every button and follows every link: 7 places, 164 ways on. It proves that none is dead and that every page leads home | `blood test -k page` |
+| **Front page** (`home/`) | The round menu, laid out and drawn by Blood's `ui` and `ui.web` packages | `sh home/build.sh` |
 
 `sh check.sh` builds the tools into `bin/` and runs all of it except the homepage build.
 
 To record your own run, add `?record` to the address, play, and press **Save recording**.
 
-**Limits:** a replay covers game logic and drawing data. It says nothing about sound, the GPU or touch delay.
+**Limits:** a replay covers game logic and drawing data. It says nothing about sound, the GPU or touch delay. The proof covers each page as a first visit shows it; the random players check links on the screens after that.
 
 Working on this with a coding agent? [AGENTS.md](AGENTS.md) has the short version.
 

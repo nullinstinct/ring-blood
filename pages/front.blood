@@ -1,0 +1,16 @@
+namespace pages
+
+/// A circle on the front page: its name, the word under it, a longer line for the plain list, and where it goes.
+pub struct Stop { name: str, short: str, about: str, to: str }
+
+pub fn play() -> Stop { Stop { name: "Play", short: "", about: "pick a song and a pattern", to: Page.Songs.address() } }
+
+/// The circles on the rim, clockwise from the top.
+pub fn rim() -> Vec<Stop> {
+    [
+        Stop { name: "Rings", short: "echoes", about: "six rings that show what is next", to: Page.Rings.address() }
+        Stop { name: "Simple Lab", short: "shuffle", about: "shuffle a map and rate it", to: Page.Quick.address() }
+        Stop { name: "Full Lab", short: "tune", about: "change everything about a map", to: Page.Lab.address() }
+        Stop { name: "Mechanics", short: "practice", about: "practise one move at a time", to: Page.Drills.address() }
+    ]
+}

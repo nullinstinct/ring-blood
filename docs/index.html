@@ -1,24 +1,34 @@
-<!doctype html>
-<html lang="en" data-audio="mp3">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#14060a">
-<title>Ring · Blood</title>
-<link rel="stylesheet" href="blood.css">
-<body>
-<canvas id="cv"></canvas>
-<div class="panel" id="top">
-  <button id="points" aria-label="Pause and open the scoreboard"><b id="sScore">0</b> points <span id="chain"></span> <i>›</i></button>
-  <div id="streakTrack"><i></i></div>
-  <div class="tiles">
-    <div class="now"><b id="sNow">0</b><span>Streak</span></div>
-    <div><b id="sBest">0</b><span>Best streak</span></div>
-    <div><b id="sAcc">0%</b><span>Accuracy</span></div>
-  </div>
-</div>
-<div id="word" aria-hidden="true"></div>
-<div id="hitBanner" aria-hidden="true"></div>
-<div class="panel" id="bottom"><span id="cue"></span><button id="again" hidden>↻ Restart</button><button id="leave" hidden>Menu</button><button id="stop">Stop</button></div>
-<div id="rl"><main><h1>Opening Ring…</h1><p>If this takes more than a few seconds, reload the page.</p></main></div>
-<script src="blood.js" defer></script>
-</html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0d0305"><title>Ring</title>
+<style>/* The plain list is what shows if the drawn menu cannot start. */
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{height:100%;background:#0d0305;color:#fff;-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100%;display:flex;flex-direction:column;font:16px/1.4 system-ui;background:radial-gradient(ellipse at 50% 55%,#3a0a14,#0d0305 72%) no-repeat;padding:max(20px,env(safe-area-inset-top)) 0 max(14px,env(safe-area-inset-bottom))}
+header{padding:0 20px;text-align:center}
+h1{font-size:44px;font-weight:800;letter-spacing:-2px;line-height:1.05;margin:0}
+p{margin:4px 0 0;color:#ffa9b1;font-size:15px}
+footer{padding:0 20px;text-align:center;font-size:13px;color:#c08a92}
+#stage{position:relative;flex:1}
+canvas{display:none}
+nav{display:grid;gap:8px;max-width:440px;margin:24px auto;padding:0 18px}
+nav a{display:flex;justify-content:space-between;align-items:baseline;gap:12px;color:#fff;font-weight:700;text-decoration:none;background:#2a0910;border:1px solid #7a1626;border-radius:14px;padding:13px 16px}
+nav small{font-weight:500;color:#ffa9b1}
+.live{height:100dvh;overflow:hidden}
+.live #stage{min-height:300px;touch-action:manipulation}
+.live canvas{display:block;position:absolute;inset:0;width:100%;height:100%}
+.live nav{display:block;position:static;margin:0;padding:0;max-width:none}
+.live nav a{position:absolute;padding:0;border:0;border-radius:50%;background:none;color:transparent;overflow:hidden;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.live nav a:not([style]){visibility:hidden}
+.live nav small{color:transparent}
+.live nav a:focus-visible{outline:3px solid #fff;outline-offset:4px}
+</style></head><body>
+<header><h1>Ring</h1><p>A rhythm game for two thumbs, written in Blood</p></header>
+<main id="stage"><canvas aria-hidden="true"></canvas><nav>
+<a href="blood.html" data-name="Play">Play<small>pick a song and a pattern</small></a>
+<a href="blood.html?page=rings" data-name="Rings">Rings<small>six rings that show what is next</small></a>
+<a href="blood.html?page=quick" data-name="Simple Lab">Simple Lab<small>shuffle a map and rate it</small></a>
+<a href="blood.html?page=lab" data-name="Full Lab">Full Lab<small>change everything about a map</small></a>
+<a href="blood.html?page=mechanics" data-name="Mechanics">Mechanics<small>practise one move at a time</small></a>
+</nav></main>
+<footer>build 04242fa7c9</footer>
+<script type="module" src="home/menu.js"></script>
+</body></html>

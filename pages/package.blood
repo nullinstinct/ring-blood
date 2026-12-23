@@ -1,0 +1,8 @@
+/// Every page there is, its address, and the circles of the front page. The game, the front page and the drawn menu
+/// all read this one list, so a link to a page that does not exist does not compile.
+Package {
+    name: "pages"
+    src: "."
+    caps: []
+    test_caps: []
+}
